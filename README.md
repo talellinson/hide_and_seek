@@ -39,6 +39,11 @@ rows; for regression it is a value per row. `g` is optional per-instance ground 
 shape as the mask, with 1 where a feature genuinely drives that row's target — supply it and
 `evaluate` scores the masks themselves, not just the predictions.
 
+Everything works down to a single row, including `explain` and `evaluate`. A one-vs-rest AUC
+is undefined when a class has no positive examples, so on a slice missing a class — a single
+instance among them — `roc_auc` and `pr_auc` come back as `nan` with a warning rather than
+silently. Accuracy and the mask metrics are unaffected.
+
 `python examples/toy_example.py` runs the whole thing on the Syn4 benchmark.
 
 ### What you get back
@@ -114,7 +119,8 @@ src/hide_and_seek/
   metrics.py         mask_metrics, classification_metrics, regression_metrics
 ```
 
-`pytest -q` runs the suite (~2 min).
+`pytest -q` runs the suite. It uses the GPU when one is available — about 30s, against ~11
+minutes on CPU. Force the CPU path with `HNS_TEST_DEVICE=cpu pytest -q`.
 
 ## Differences from the paper code
 

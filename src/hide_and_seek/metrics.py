@@ -7,6 +7,8 @@ convention used in the paper.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 from sklearn.metrics import (
     accuracy_score,
@@ -52,7 +54,12 @@ def mask_metrics(binary_mask: np.ndarray, g_truth: np.ndarray) -> dict:
 
 
 def classification_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> dict:
-    """Accuracy plus ROC-AUC and PR-AUC. ``y_true`` may be labels or one-hot."""
+    """Accuracy plus ROC-AUC and PR-AUC. ``y_true`` may be labels or one-hot.
+
+    A one-vs-rest AUC is undefined for a class with no positive examples, so if any class is
+    missing from ``y_true`` -- including when scoring a single instance -- both AUCs come
+    back as ``nan`` with a warning. Accuracy is still computed.
+    """
     y_true = np.asarray(y_true)
     y_prob = np.asarray(y_prob)
     if y_true.ndim == 2:
@@ -60,13 +67,23 @@ def classification_metrics(y_true: np.ndarray, y_prob: np.ndarray) -> dict:
 
     acc = accuracy_score(y_true, y_prob.argmax(axis=1))
     n_classes = y_prob.shape[1]
+    present = np.unique(y_true)
+
+    if len(present) < n_classes:
+        missing = sorted(set(range(n_classes)) - set(present.tolist()))
+        warnings.warn(
+            f"Classes {missing} have no examples in y_true, so their one-vs-rest scores are "
+            "undefined; roc_auc and pr_auc are nan. Accuracy is unaffected.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return {"accuracy": float(acc), "roc_auc": float("nan"), "pr_auc": float("nan")}
 
     if n_classes == 2:
         positive = y_prob[:, 1]
         roc_auc = roc_auc_score(y_true, positive)
         pr_auc = average_precision_score(y_true, positive)
     else:
-        # Pass the full label set explicitly: a test split need not contain every class.
         labels = np.arange(n_classes)
         roc_auc = roc_auc_score(y_true, y_prob, multi_class="ovr", labels=labels)
         pr_auc = average_precision_score(label_binarize(y_true, classes=labels), y_prob)

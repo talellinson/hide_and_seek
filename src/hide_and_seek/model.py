@@ -246,6 +246,24 @@ class HideAndSeek:
         self.num_classes_ = None
         return y
 
+    def _encode_targets(self, y) -> np.ndarray:
+        """Map user-facing labels onto the class indices ``predict_proba``'s columns use.
+
+        ``classes_`` need not be ``0..C-1`` -- fitting on labels like ``{3, 7}`` is fine --
+        so scoring has to translate before comparing against predicted probabilities.
+        """
+        y = np.asarray(y)
+        if y.ndim == 2 and y.shape[1] > 1:
+            return y.argmax(axis=1)
+        y = y.reshape(-1)
+        unknown = np.setdiff1d(y, self.classes_)
+        if unknown.size:
+            raise ValueError(
+                f"y contains labels not seen during fit: {unknown.tolist()}. "
+                f"Known classes are {self.classes_.tolist()}."
+            )
+        return np.searchsorted(self.classes_, y)
+
     def _transform_x(self, X: np.ndarray) -> np.ndarray:
         if not self.scale_x:
             return X
@@ -421,7 +439,9 @@ class HideAndSeek:
         """
         scores: dict = {}
         if self.is_classification:
-            scores.update(classification_metrics(y, self.predict_proba(X)))
+            scores.update(
+                classification_metrics(self._encode_targets(y), self.predict_proba(X))
+            )
         else:
             scores.update(regression_metrics(y, self.predict(X)))
 

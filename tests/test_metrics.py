@@ -56,16 +56,35 @@ def test_classification_accepts_one_hot_targets():
     assert labels == one_hot
 
 
-@pytest.mark.filterwarnings("ignore::UserWarning")
-@pytest.mark.filterwarnings("ignore::sklearn.exceptions.UndefinedMetricWarning")
-def test_multiclass_metrics_handle_a_missing_class():
-    """A test split need not contain every class the model was trained on."""
-    y_true = np.array([0, 0, 1, 1])
+def test_missing_class_warns_and_gives_nan_aucs():
+    """A one-vs-rest AUC is undefined without positives; say so rather than return a silent nan."""
+    y_true = np.array([0, 0, 1, 1])  # class 2 never appears
     y_prob = np.array(
         [[0.7, 0.2, 0.1], [0.6, 0.3, 0.1], [0.2, 0.7, 0.1], [0.1, 0.8, 0.1]]
     )
-    scores = classification_metrics(y_true, y_prob)
+
+    with pytest.warns(RuntimeWarning, match=r"Classes \[2\] have no examples"):
+        scores = classification_metrics(y_true, y_prob)
+
+    assert np.isnan(scores["roc_auc"]) and np.isnan(scores["pr_auc"])
     assert scores["accuracy"] == pytest.approx(1.0)
+
+
+def test_single_sample_scores_accuracy_without_aucs():
+    """Scoring one instance is legitimate; it just cannot support an AUC."""
+    with pytest.warns(RuntimeWarning):
+        scores = classification_metrics(np.array([0]), np.array([[0.9, 0.1]]))
+
+    assert scores["accuracy"] == pytest.approx(1.0)
+    assert np.isnan(scores["roc_auc"]) and np.isnan(scores["pr_auc"])
+
+
+def test_all_classes_present_scores_normally():
+    y_true = np.array([0, 1, 2, 0, 1, 2])
+    y_prob = np.eye(3)[y_true] * 0.7 + 0.1  # rows sum to 1, as sklearn requires
+    scores = classification_metrics(y_true, y_prob)
+    assert scores["roc_auc"] == pytest.approx(1.0)
+    assert not np.isnan(scores["pr_auc"])
 
 
 def test_regression_metrics():
