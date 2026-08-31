@@ -1,8 +1,7 @@
 """Scoring for masks and for predictions.
 
 ``mask_metrics`` needs a per-instance ground truth ``g`` (same shape as the mask, 1 where a
-feature genuinely drives that instance's label). Values are on a percent scale, matching the
-convention used in the paper.
+feature genuinely drives that instance's label). Its rates are reported on a percent scale.
 """
 
 from __future__ import annotations
@@ -22,7 +21,9 @@ from sklearn.preprocessing import label_binarize
 
 __all__ = ["mask_metrics", "classification_metrics", "regression_metrics"]
 
-# Kept from the original implementation so numbers stay comparable to the paper.
+# Divide-by-zero guards for rows where nothing is relevant or nothing was selected. The two
+# magnitudes differ only because the reference implementation used them that way; they are
+# kept as-is so scores stay comparable with previously published numbers.
 _RATE_EPS = 1e-8
 _F1_EPS = 1e-10
 

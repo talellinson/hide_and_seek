@@ -55,8 +55,9 @@ class HideAndSeek:
     ----------
     task : {'classification', 'regression'}
     lmbda : float
-        Weight on the mask-size penalty. The main knob: higher means sparser masks. Tune it
-        -- 0.3 was tuned for the paper's 11-feature synthetic data and does not transfer.
+        Weight on the mask-size penalty. The main knob: higher means sparser masks. Retune
+        it per dataset -- 0.3 suits the 11-feature synthetic benchmark in ``examples/``,
+        while the same model needed 2.8 at 100 features.
     n_epochs : int
         Full-batch gradient steps. Training is full-batch; there is no mini-batching.
     hide_hidden_dim, seek_hidden_dim, hide_num_hidden_layers, seek_num_hidden_layers : int

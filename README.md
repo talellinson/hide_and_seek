@@ -9,8 +9,9 @@ how much the mask keeps forces the hider to surrender every feature the seeker d
 genuinely need. What survives is a per-instance feature selection: different rows can select
 different features, which is the point.
 
-This is a clean-room port of the model from the AISTATS 2026 paper code, restructured as a
-class to build on. See [Differences from the paper code](#differences-from-the-paper-code).
+The method was first described in *Hide&Seek: Learning to Explain in an End-to-End
+Differentiable Network*. This is a port of the AISTATS 2026 implementation, restructured as
+a class to build on — see [Differences from the paper code](#differences-from-the-paper-code).
 
 ## Install
 

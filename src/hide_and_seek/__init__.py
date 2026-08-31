@@ -1,4 +1,8 @@
-"""Instance-wise feature selection with a hide-and-seek mask network."""
+"""Instance-wise feature selection with a hide-and-seek mask network.
+
+The method was first described in "Hide&Seek: Learning to Explain in an End-to-End
+Differentiable Network".
+"""
 
 from hide_and_seek.losses import lambda_schedule, mask_penalty, task_loss, total_loss
 from hide_and_seek.metrics import (
