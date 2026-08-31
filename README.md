@@ -15,11 +15,34 @@ a class to build on — see [Differences from the paper code](#differences-from-
 
 ## Install
 
+Install into a virtualenv of its own, **not** into the `hide-and-seek` conda env the frozen
+AISTATS 2026 repo runs in:
+
 ```bash
+python -m venv --system-site-packages .venv   # reuses the conda env's torch / scikit-learn
+source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Needs Python ≥ 3.9, torch, numpy, scikit-learn. Uses CUDA automatically when available.
+`--system-site-packages` means torch and scikit-learn come from the underlying environment
+instead of being reinstalled, so the venv costs nothing but keeps the two projects apart.
+Needs Python ≥ 3.9; CUDA is used automatically and is required by the tests.
+
+### Why the separate env
+
+Both this package and the frozen repo answer to the import name `hide_and_seek`, and the
+frozen one has no `__init__.py` — it is a PEP 420 *namespace* package. When Python scans
+`sys.path` it records a namespace portion and keeps looking, and a regular package found
+later wins outright. So installing this package anywhere in the same environment shadows the
+frozen one no matter that `repo_paths.py` puts the frozen root at `sys.path[0]`:
+
+```
+ImportError: cannot import name 'train_nn' from 'hide_and_seek.model'
+             (/home/tyellins/projects/hide_and_seek/src/hide_and_seek/model.py)
+```
+
+Neither `PYTHONPATH` nor `sys.path.insert` can fix that — position is not what decides it.
+Keeping this package out of the conda env is what keeps the frozen repo runnable.
 
 ## Use
 
