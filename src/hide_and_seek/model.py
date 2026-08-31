@@ -9,19 +9,46 @@ does not genuinely need, so the mask it settles on is a per-instance feature sel
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional, Union
 
 import numpy as np
 import torch
 
-from hide_and_seek.losses import lambda_schedule, total_loss
+from hide_and_seek.losses import lambda_schedule, task_loss, total_loss
 from hide_and_seek.metrics import classification_metrics, mask_metrics, regression_metrics
-from hide_and_seek.nets import HideAndSeekNet
+from hide_and_seek.nets import HideAndSeekNet, SeekNet
 from hide_and_seek.perturbations import Perturber, make_perturber
 
-__all__ = ["HideAndSeek"]
+__all__ = ["HideAndSeek", "MaskCollapseWarning"]
 
 _TASKS = ("classification", "regression")
+
+# A collapsed run is one where the hider gave up the informative features instead of pruning
+# the useless ones, leaving a selection that means nothing. It is detected by asking what the
+# masking cost in predictive power: train a seeker on the raw features as a reference, and
+# compare it against the masked model on held-out data.
+#
+#     gap = score(unmasked reference) - score(hide-and-seek)
+#
+# Being relative to what the data itself supports is what makes this portable. Healthy runs
+# score at or below zero -- the masked model usually *beats* the unmasked one, because
+# masking regularises -- so a clearly positive gap is the alarm.
+#
+# Calibrated over 240 runs (6 synthetic benchmarks x 20 seeds x 2 data generators). Exactly
+# one was a severe collapse: gap +0.2087, against +0.0212 for the worst of the other 239.
+#
+# Rules based on the mask alone were tried and rejected, because whether a healthy mask grows
+# or shrinks is a property of the dataset's target sparsity rather than of the run's health:
+# a problem needing 2 features in 11 correctly shrinks and never grows, and one needing 2 in
+# 100 correctly shrinks to near nothing. Both would be flagged. See
+# `experiments/collapse/README.md` for the measurements.
+_COLLAPSE_FREE_FRACTION = 0.05
+
+
+class MaskCollapseWarning(UserWarning):
+    """The hider never expanded its mask, so the selection is probably meaningless."""
+
 
 _PARAM_NAMES = (
     "task",
@@ -39,6 +66,8 @@ _PARAM_NAMES = (
     "lmbda_exponent",
     "mask_temperature",
     "mask_threshold",
+    "collapse_check",
+    "collapse_gap_threshold",
     "scale_x",
     "scale_y",
     "seed",
@@ -79,6 +108,14 @@ class HideAndSeek:
         Divides the hider's logits before the sigmoid. Below 1.0 sharpens toward hard 0/1.
     mask_threshold : float
         Cut used to binarise soft masks.
+    collapse_check : bool
+        Train an unmasked reference seeker alongside the model so that ``evaluate`` can report
+        how much predictive power the masking cost, and warn when that cost indicates the
+        hider collapsed. Off by default because it roughly doubles training time. The verdict
+        needs held-out data, so it is produced by ``evaluate``, not by ``fit``.
+    collapse_gap_threshold : float
+        How far the unmasked reference may beat the masked model before ``evaluate`` warns.
+        Catches severe collapse; it will not flag a merely degraded run.
     scale_x, scale_y : bool
         Standardise features (and, for regression, the target) using training statistics.
         The fitted statistics are kept on the model, and ``predict`` undoes the y-scaling.
@@ -106,6 +143,21 @@ class HideAndSeek:
     n_features_in_, num_classes_, classes_
     perturber_ : Perturber
         Fitted perturber; its ``reference_`` is the (scaled) training set it draws from.
+    mask_expansion_ : float
+        Peak mask size over training divided by its size at initialisation. Reported for
+        context; the verdict does not use it, because how far the mask gets depends on how
+        many steps it had.
+    mask_shrinkage_, mask_growth_ratio_, mask_expansion_ : float
+        Shape of the mask's trajectory, reported for context only. None of them is used for
+        the verdict: whether a healthy mask grows or shrinks depends on the dataset's target
+        sparsity, not on the run's health.
+    baseline_net_ : SeekNet or None
+        The unmasked reference, when ``collapse_check`` is on.
+    baseline_gap_ : float or None
+        How much predictive score the unmasked reference beat the masked model by, on the
+        data last passed to ``evaluate``.
+    mask_collapsed_ : bool or None
+        ``evaluate``'s verdict. ``None`` until ``evaluate`` runs with ``collapse_check`` on.
 
     Attributes set by ``explain``
     -----------------------------
@@ -130,6 +182,8 @@ class HideAndSeek:
         lmbda_exponent: float = 2.0,
         mask_temperature: float = 1.0,
         mask_threshold: float = 0.5,
+        collapse_check: bool = False,
+        collapse_gap_threshold: float = 0.1,
         scale_x: bool = True,
         scale_y: bool = True,
         seed: int = 0,
@@ -159,6 +213,8 @@ class HideAndSeek:
         self.lmbda_exponent = lmbda_exponent
         self.mask_temperature = mask_temperature
         self.mask_threshold = mask_threshold
+        self.collapse_check = collapse_check
+        self.collapse_gap_threshold = collapse_gap_threshold
         self.scale_x = scale_x
         self.scale_y = scale_y
         self.seed = seed
@@ -182,6 +238,12 @@ class HideAndSeek:
         self.mask_ = None
         self.binary_mask_ = None
         self.pct_selected_ = None
+        self.mask_expansion_ = None
+        self.mask_growth_ratio_ = None
+        self.mask_shrinkage_ = None
+        self.baseline_net_ = None
+        self.baseline_gap_ = None
+        self.mask_collapsed_ = None
 
     # ------------------------------------------------------------------ helpers
 
@@ -375,7 +437,103 @@ class HideAndSeek:
 
         self.mask_train_ = self._masks_from_scaled(x_t)
         self.binary_mask_train_ = (self.mask_train_ > self.mask_threshold).astype(float)
+        self._record_mask_trajectory()
+        if self.collapse_check:
+            self.baseline_net_ = self._fit_baseline(x_t, y_t, output_dim, device)
         return self
+
+    def _fit_baseline(self, x_t, y_t, output_dim, device) -> SeekNet:
+        """A seeker trained on the raw features: the reference the mask is judged against."""
+        torch.manual_seed(self.seed)
+        net = SeekNet(
+            input_dim=self.n_features_in_, hidden_dim=self.seek_hidden_dim,
+            output_dim=output_dim, num_hidden_layers=self.seek_num_hidden_layers,
+        ).to(device)
+        optimizer = torch.optim.Adam(
+            net.parameters(), lr=self.lr, weight_decay=self.weight_decay
+        )
+        for _ in range(self.n_epochs):
+            net.train()
+            optimizer.zero_grad(set_to_none=True)
+            task_loss(net(x_t), y_t, self.task).backward()
+            optimizer.step()
+        net.eval()
+        return net
+
+    # ------------------------------------------------------------- collapse check
+
+    def _record_mask_trajectory(self) -> None:
+        """Shape statistics for the mask over training. Context only, never a verdict."""
+        mask_mean = self.history_["mask_mean"]
+        initial = mask_mean[0]
+        self.mask_expansion_ = float(max(mask_mean) / initial) if initial > 0 else float("nan")
+
+        free = self._free_epochs()
+        grew = [b > a for a, b in zip(mask_mean, mask_mean[1:])][: max(free - 1, 0)]
+        self.mask_growth_ratio_ = float(sum(grew) / len(grew)) if grew else float("nan")
+        self.mask_shrinkage_ = float(mask_mean[-1] / initial) if initial > 0 else float("nan")
+
+    def _free_epochs(self) -> int:
+        """Epochs whose sparsity penalty was small enough for the mask to grow freely."""
+        if self.lmbda <= 0:
+            return 0  # no penalty at all, so there is no collapse of this kind to detect
+        ceiling = _COLLAPSE_FREE_FRACTION * self.lmbda
+        return sum(1 for lam in self.history_["lmbda_eff"] if lam <= ceiling)
+
+    def _baseline_score(self, X, y) -> float:
+        """The unmasked reference's score on ``X``, in the same units as the model's own."""
+        x_t = self._prepare(X)
+        with torch.no_grad():
+            output = self.baseline_net_(x_t).cpu()
+        if self.is_classification:
+            probs = torch.softmax(output, dim=1).numpy()
+            return classification_metrics(self._encode_targets(y), probs)["roc_auc"]
+        y_pred = output.numpy().reshape(-1)
+        if self.y_mean_ is not None:
+            y_pred = y_pred * self.y_scale_ + self.y_mean_
+        return regression_metrics(y, y_pred)["r2"]
+
+    def _check_for_collapse(self, X, y, model_score: float) -> float:
+        """Compare the masked model against the unmasked reference on held-out data."""
+        gap = self._baseline_score(X, y) - model_score
+        self.baseline_gap_ = float(gap)
+        self.mask_collapsed_ = bool(gap > self.collapse_gap_threshold)
+        if self.mask_collapsed_:
+            warnings.warn(
+                f"Mask collapse: an unmasked model scores {gap:.4f} higher than this one "
+                f"(threshold {self.collapse_gap_threshold}), so masking cost predictive power "
+                "rather than merely removing noise. The hider appears to have given up "
+                "informative features, making this run's selection unreliable. Refitting with "
+                "a different seed usually resolves it.\n"
+                f"  config    : seed={self.seed}, lmbda={self.lmbda}, "
+                f"n_epochs={self.n_epochs}, perturbation={self.perturbation!r}\n"
+                f"  mask size : ended at {self.mask_shrinkage_:.1%} of its initial size",
+                MaskCollapseWarning,
+                stacklevel=3,
+            )
+        return self.baseline_gap_
+
+    def collapse_report(self) -> dict:
+        """The collapse check's inputs and verdict, for logging across many runs."""
+        self._check_fitted()
+        mask_mean = self.history_["mask_mean"]
+        return {
+            "collapsed": self.mask_collapsed_,
+            "baseline_gap": self.baseline_gap_,
+            "threshold": self.collapse_gap_threshold,
+            "check_enabled": self.collapse_check,
+            "shrinkage": self.mask_shrinkage_,
+            "growth_ratio": self.mask_growth_ratio_,
+            "expansion": self.mask_expansion_,
+            "mask_mean_initial": mask_mean[0],
+            "mask_mean_peak": max(mask_mean),
+            "mask_mean_final": mask_mean[-1],
+            "peak_epoch": int(max(range(len(mask_mean)), key=mask_mean.__getitem__)),
+            "free_epochs": self._free_epochs(),
+            "seed": self.seed,
+            "lmbda": self.lmbda,
+            "n_epochs": self.n_epochs,
+        }
 
     # ------------------------------------------------------------------ inference
 
@@ -450,6 +608,13 @@ class HideAndSeek:
         scores["pct_selected"] = self.pct_selected_
         if g is not None:
             scores.update(mask_metrics(self.binary_mask_, g))
+
+        if self.baseline_net_ is not None:
+            reference_metric = "roc_auc" if self.is_classification else "r2"
+            scores["baseline_gap"] = self._check_for_collapse(
+                X, y, scores[reference_metric]
+            )
+            scores["collapsed"] = self.mask_collapsed_
         return scores
 
     # ------------------------------------------------------------- persistence
@@ -473,6 +638,12 @@ class HideAndSeek:
                     "history_": self.history_,
                     "mask_train_": self.mask_train_,
                     "binary_mask_train_": self.binary_mask_train_,
+                    "mask_expansion_": self.mask_expansion_,
+                    "mask_growth_ratio_": self.mask_growth_ratio_,
+                    "mask_shrinkage_": self.mask_shrinkage_,
+                    "baseline_state_dict": (None if self.baseline_net_ is None
+                                            else self.baseline_net_.state_dict()),
+                    "mask_collapsed_": self.mask_collapsed_,
                 },
             },
             path,
@@ -490,6 +661,7 @@ class HideAndSeek:
         model = cls(**params)
         target = model._resolve_device()
 
+        baseline_state = blob["fitted"].pop("baseline_state_dict", None)
         for key, value in blob["fitted"].items():
             setattr(model, key, value)
 
@@ -505,6 +677,15 @@ class HideAndSeek:
         )
         net.load_state_dict(blob["state_dict"])
         model.net_ = net.to(target)
+
+        if baseline_state is not None:
+            baseline = SeekNet(
+                input_dim=model.n_features_in_, hidden_dim=model.seek_hidden_dim,
+                output_dim=(model.num_classes_ if model.is_classification else 1),
+                num_hidden_layers=model.seek_num_hidden_layers,
+            )
+            baseline.load_state_dict(baseline_state)
+            model.baseline_net_ = baseline.to(target).eval()
 
         perturber = blob["perturber"]
         perturber.reference_ = perturber.reference_.to(target)
@@ -553,6 +734,18 @@ class HideAndSeek:
                 )
             )
             lines.append(f"  final loss    : {self.history_['loss'][-1]:.4f}")
+            lines.append(
+                f"  mask size     : ended at {self.mask_shrinkage_:.0%} of initial, "
+                f"peaked at {self.mask_expansion_:.2f}x"
+            )
+            if not self.collapse_check:
+                verdict = "not checked (collapse_check=False)"
+            elif self.mask_collapsed_ is None:
+                verdict = "pending -- call evaluate() on held-out data"
+            else:
+                verdict = (f"COLLAPSED (gap {self.baseline_gap_:+.4f})"
+                           if self.mask_collapsed_ else f"ok (gap {self.baseline_gap_:+.4f})")
+            lines.append(f"  collapse      : {verdict}")
             lines.append(
                 f"  mask kept     : {self.binary_mask_train_.mean():.4f} of features on train"
             )

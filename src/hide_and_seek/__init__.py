@@ -10,7 +10,7 @@ from hide_and_seek.metrics import (
     mask_metrics,
     regression_metrics,
 )
-from hide_and_seek.model import HideAndSeek
+from hide_and_seek.model import HideAndSeek, MaskCollapseWarning
 from hide_and_seek.nets import HideAndSeekNet, HideNet, SeekNet
 from hide_and_seek.perturbations import (
     PERTURBATION_METHODS,
@@ -24,6 +24,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "HideAndSeek",
+    "MaskCollapseWarning",
     "HideAndSeekNet",
     "HideNet",
     "SeekNet",

@@ -83,6 +83,7 @@ silently. Accuracy and the mask metrics are unaffected.
 | `net_`, `net_.hide`, `net_.seek` | the torch modules |
 | `perturber_` | fitted perturber; `perturber_.reference_` is the bank it draws from |
 | `n_features_in_`, `num_classes_`, `classes_` | fitted data shape |
+| `mask_collapsed_`, `baseline_gap_` | collapse verdict, when `collapse_check=True` |
 
 `get_params()` returns the full config, `summary()` prints a readable dump, and
 `save(path)` / `HideAndSeek.load(path)` round-trip a fitted model including its scalers and
@@ -101,6 +102,40 @@ reach it halfway and hold.
 
 `mask_temperature` divides the hider's logits before the sigmoid — below 1.0 pushes masks
 toward hard 0/1.
+
+## Detecting a collapsed run
+
+Occasionally the hider gives up the informative features instead of pruning the useless ones,
+and the resulting mask means nothing. It is rare — 1 run in 240 across the six benchmarks at
+the tuned λ — but silent, and the masks still look like masks.
+
+```python
+hs = HideAndSeek(collapse_check=True)      # off by default: roughly doubles training time
+hs.fit(x_train, y_train)
+scores = hs.evaluate(x_test, y_test)       # warns here if the run collapsed
+scores["baseline_gap"], scores["collapsed"]
+```
+
+`collapse_check` trains a second seeker on the *unmasked* features as a reference, and
+`evaluate` reports how much predictive score the masking cost:
+
+```
+gap = score(unmasked reference) - score(hide-and-seek)
+```
+
+Healthy runs come out at or **below** zero — masking usually beats the unmasked model, because
+it regularises. A clearly positive gap means masking destroyed signal rather than removing
+noise. Over 240 runs the one genuine collapse scored +0.209 while every healthy run fell in
+[-0.040, +0.021], so the 0.1 default sits with a ~10× margin.
+
+The verdict comes from `evaluate` rather than `fit` because it needs held-out data; measured
+in-sample the margin shrinks from 9.8× to 2.9×, since the unmasked reference overfits more
+than the masked model does.
+
+This catches *severe* collapse only. It will not flag a merely degraded run, and rules based
+on the mask itself — did it grow, did it end up small — were tested and rejected: whether a
+healthy mask grows or shrinks depends on the dataset's target sparsity, not the run's health.
+`experiments/collapse/README.md` has the measurements.
 
 ## Perturbations
 

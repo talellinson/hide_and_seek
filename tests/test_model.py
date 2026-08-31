@@ -1,8 +1,10 @@
+import warnings
+
 import numpy as np
 import pytest
 import torch
 
-from hide_and_seek import HideAndSeek
+from hide_and_seek import HideAndSeek, MaskCollapseWarning
 
 RELEVANT = [0, 1]
 N_FEATURES = 6
@@ -311,3 +313,129 @@ def test_summary_and_repr(device):
     text = model.summary()
     assert "perturbation" in text and "scale_x" in text
     assert "fitted" in repr(model)
+
+
+# ------------------------------------------------------------- collapse check
+
+
+def test_collapse_check_is_off_by_default(device):
+    """It roughly doubles training time, so it must be opt-in."""
+    model, X, y = fit_classifier(device, n_epochs=30)
+    assert model.baseline_net_ is None
+    assert model.mask_collapsed_ is None
+    assert "baseline_gap" not in model.evaluate(X, y)
+
+
+def test_fit_does_not_warn_the_verdict_needs_held_out_data(device):
+    """fit only has training data; the calibrated margin is on held-out data."""
+    X, y = make_classification()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", MaskCollapseWarning)
+        model = HideAndSeek(
+            lmbda=20.0, n_epochs=200, seed=0, collapse_check=True,
+            device=device, verbose=False,
+        ).fit(X, y)
+    assert model.baseline_net_ is not None
+    assert model.mask_collapsed_ is None  # pending until evaluate
+
+
+def test_collapsed_run_is_flagged_by_evaluate(device):
+    """A penalty heavy enough to destroy the mask must cost predictive power, and be said so."""
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=20.0, n_epochs=200, seed=0, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+
+    with pytest.warns(MaskCollapseWarning, match="unmasked model scores"):
+        scores = model.evaluate(X, y)
+
+    assert scores["collapsed"] is True
+    assert scores["baseline_gap"] > model.collapse_gap_threshold
+    assert model.binary_mask_train_.mean() == 0.0
+
+
+def test_healthy_run_is_not_flagged(device):
+    """Masking usually beats the unmasked reference, so a healthy gap is at or below zero."""
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=0.3, n_epochs=500, seed=0, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", MaskCollapseWarning)
+        scores = model.evaluate(X, y)
+
+    assert scores["collapsed"] is False
+    assert scores["baseline_gap"] < model.collapse_gap_threshold
+    importances = model.feature_importances_
+    assert importances[RELEVANT].min() > importances[2:].max()
+
+
+def test_a_correctly_shrinking_mask_is_not_flagged(device):
+    """The honest answer here is 2 of 6 features, so the mask shrinks from its 0.5 start.
+
+    Rules based on mask size or mask growth flagged exactly this pattern; a gap relative to
+    what the data supports does not, because the selection still predicts well.
+    """
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=0.3, n_epochs=500, seed=5, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", MaskCollapseWarning)
+        model.evaluate(X, y)
+
+    assert model.mask_shrinkage_ < 0.75   # the mask really did shrink a long way
+    assert model.mask_collapsed_ is False  # and that is not a collapse
+
+
+def test_warning_names_the_configuration(device):
+    """The message must identify the run, so collapses can be traced across a sweep."""
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=20.0, n_epochs=200, seed=7, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+    with pytest.warns(MaskCollapseWarning) as caught:
+        model.evaluate(X, y)
+    message = str(caught[0].message)
+    assert "seed=7" in message and "lmbda=20.0" in message
+
+
+def test_collapse_check_works_for_regression(device):
+    X, y = make_regression()
+    model = HideAndSeek(
+        task="regression", n_epochs=400, lmbda=0.1, seed=0, collapse_check=True,
+        device=device, verbose=False,
+    ).fit(X, y)
+    scores = model.evaluate(X, y)
+    assert "baseline_gap" in scores and scores["collapsed"] is False
+
+
+def test_collapse_report_contents(device):
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=0.3, n_epochs=500, seed=0, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+    model.evaluate(X, y)
+    report = model.collapse_report()
+    assert set(report) == {
+        "collapsed", "baseline_gap", "threshold", "check_enabled", "shrinkage",
+        "growth_ratio", "expansion", "mask_mean_initial", "mask_mean_peak",
+        "mask_mean_final", "peak_epoch", "free_epochs", "seed", "lmbda", "n_epochs",
+    }
+    assert report["check_enabled"] is True
+    assert report["baseline_gap"] == pytest.approx(model.baseline_gap_)
+
+
+def test_baseline_survives_save_load(tmp_path, device):
+    X, y = make_classification()
+    model = HideAndSeek(
+        lmbda=0.3, n_epochs=200, seed=0, collapse_check=True, device=device, verbose=False
+    ).fit(X, y)
+    expected = model.evaluate(X, y)["baseline_gap"]
+
+    path = tmp_path / "m.pt"
+    model.save(path)
+    loaded = HideAndSeek.load(path, device=device)
+
+    assert loaded.baseline_net_ is not None
+    assert loaded.evaluate(X, y)["baseline_gap"] == pytest.approx(expected, abs=1e-6)
