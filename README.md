@@ -1,0 +1,186 @@
+# hide-and-seek
+
+Instance-wise feature selection with a mask network.
+
+Two networks train jointly against one objective. The **hider** proposes a soft mask over the
+input features. The **seeker** sees a mixture — the true value where the mask is on, a "null"
+draw from a perturber where it is off — and has to predict the target from that. A penalty on
+how much the mask keeps forces the hider to surrender every feature the seeker does not
+genuinely need. What survives is a per-instance feature selection: different rows can select
+different features, which is the point.
+
+This is a clean-room port of the model from the AISTATS 2026 paper code, restructured as a
+class to build on. See [Differences from the paper code](#differences-from-the-paper-code).
+
+## Install
+
+```bash
+pip install -e ".[dev]"
+```
+
+Needs Python ≥ 3.9, torch, numpy, scikit-learn. Uses CUDA automatically when available.
+
+## Use
+
+```python
+from hide_and_seek import HideAndSeek
+
+hs = HideAndSeek(task="classification", lmbda=0.3, n_epochs=500, seed=0)
+hs.fit(x_train, y_train)
+
+mask   = hs.explain(x_test)                       # (n, p) soft mask in (0, 1)
+binary = hs.binary_mask_                          # (n, p) thresholded at 0.5
+proba  = hs.predict_proba(x_test)
+scores = hs.evaluate(x_test, y_test, g=g_test)    # TPR/FDR/F1 + accuracy/roc_auc/pr_auc
+```
+
+`x` is `(n_samples, n_features)`. For classification `y` is either a label vector or one-hot
+rows; for regression it is a value per row. `g` is optional per-instance ground truth, same
+shape as the mask, with 1 where a feature genuinely drives that row's target — supply it and
+`evaluate` scores the masks themselves, not just the predictions.
+
+`python examples/toy_example.py` runs the whole thing on the Syn4 benchmark.
+
+### What you get back
+
+| Attribute | |
+|---|---|
+| `mask_`, `binary_mask_`, `pct_selected_` | the most recent `explain` |
+| `mask_train_`, `binary_mask_train_` | masks over the training set |
+| `feature_importances_` | column means of `mask_train_` — how often each feature survives |
+| `x_mean_`, `x_scale_` | feature standardisation actually applied (`None` if off) |
+| `y_mean_`, `y_scale_` | target standardisation, regression only |
+| `history_` | per-epoch `loss`, `task_loss`, `mask_mean`, `lmbda_eff` |
+| `net_`, `net_.hide`, `net_.seek` | the torch modules |
+| `perturber_` | fitted perturber; `perturber_.reference_` is the bank it draws from |
+| `n_features_in_`, `num_classes_`, `classes_` | fitted data shape |
+
+`get_params()` returns the full config, `summary()` prints a readable dump, and
+`save(path)` / `HideAndSeek.load(path)` round-trip a fitted model including its scalers and
+perturbation bank.
+
+### Knobs that matter
+
+**`lmbda`** is the one to tune. It weights the mask-size penalty, so it sets how sparse the
+masks come out. The default 0.3 was tuned for the paper's 11-feature synthetic data and does
+not transfer — the same paper used 2.8 for a 100-feature version. Retune it for your data.
+
+`lmbda_warmup` and `lmbda_exponent` shape how the penalty phases in. The mask is left
+unpenalised early so the seeker can first learn something worth masking; the penalty then
+ramps up, reaching full strength at the end of training by default. Set `lmbda_warmup=0.5` to
+reach it halfway and hold.
+
+`mask_temperature` divides the hider's logits before the sigmoid — below 1.0 pushes masks
+toward hard 0/1.
+
+## Perturbations
+
+The perturber supplies the null values that stand in for hidden features, and it decides what
+"this feature matters" actually means.
+
+- **`draw_marginal`** (default) draws each feature independently from its training marginal,
+  destroying all dependence between features. A feature is selected if it carries information
+  about `y` at all.
+- **`conditional_rf`** draws each feature from its training conditional given the other
+  features, via random-forest leaf co-occurrence. Dependence between features is preserved, so
+  a feature is selected only if it carries information *beyond* what the others already carry.
+  Slower — it fits one forest per feature.
+
+```python
+HideAndSeek(perturbation="conditional_rf",
+            perturbation_kwargs={"n_estimators": 100, "min_samples_leaf": 30})
+```
+
+Both obey one contract: **a perturber is fit once on the training features, and every value it
+emits comes from that bank, with replacement.** `sample(X)` returns one null row per row of
+`X`, for any number of rows down to one — it uses `X` only for its row count and, in the
+conditional case, for the other columns of each row as conditioning context.
+
+This matters in both directions. The seeker is trained against the training-set null, so
+prediction has to use that same null or the model is scored against a reference it never saw.
+And a single-instance explanation has no distribution of its own to draw from.
+
+To add a method, subclass `Perturber` and implement `_fit` / `_sample`, then register it in
+`PERTURBATION_METHODS`.
+
+## Layout
+
+```
+src/hide_and_seek/
+  model.py           HideAndSeek — the class you use
+  nets.py            HideNet, SeekNet, HideAndSeekNet
+  perturbations.py   Perturber, MarginalPerturber, ConditionalRFPerturber
+  losses.py          lambda_schedule, task_loss, total_loss
+  metrics.py         mask_metrics, classification_metrics, regression_metrics
+```
+
+`pytest -q` runs the suite (~2 min).
+
+## Differences from the paper code
+
+Ported from `causal_flow/event_causality/AISTATS_2026/`, where the model lived behind
+`utils/tools.py::run_feature_selection_model`. The paper repo stays frozen; this one is the
+base for new work. The toy example reproduces the frozen notebook's Syn4 numbers closely
+(TPR 98.2% vs 98.6%, FDR 2.8% vs 2.9%, F1 97.6% vs 97.6%, features kept 0.370 vs 0.374).
+Exact equality is not expected — the RNG restructuring changes the draw sequence.
+
+### Removed
+
+Batch-norm, mini-batching, the validation split and `losses_on_val`, class weighting,
+knockoff perturbations, the ensemble / column-subsampling path, the LIME `predict_proba`
+adapter, `train_baseline`, the `multilabel` task, and the commented-out dead code. Synthetic
+data generation stayed behind too; the toy example carries a small inline generator.
+
+### Fixed
+
+**The λ schedule never reached λ.** The penalty was annealed as `lmbda * (epoch/n_epochs)**2`,
+which peaks at `((n-1)/n)**2 · λ` on the last epoch and is exactly 0 on the first. The
+schedule now reaches the λ you asked for, and the ramp is configurable.
+
+**`conditional_rf` discarded its own conditioning at predict time.** In training,
+`perturbed_x[i, j]` was drawn from `P(X_j | X_-j)` conditioned on train row `i` — the correct
+conditional null. At predict, the sampler could only emit `n_train` rows (it hard-required
+`len(sampler.y) == n_samples`), so those rows were resampled down to `n_test`. The value
+served to test row `i` was therefore conditioned on a *random training row*, not on row `i` —
+the conditional structure was thrown away exactly where it was being evaluated, and
+explaining a single instance raised `ValueError`. Conditioning now follows the rows being
+explained, in training and prediction alike; the values returned are still training values.
+
+**Train and predict took different perturbation paths.** Training drew each cell i.i.d. with
+replacement; prediction permuted each column and then resampled whole rows. Both honoured the
+train-bank contract and gave each row the same distribution, so this was not a bug — but it
+was two code paths for one concept, and the predict path duplicated rows wholesale. Now one
+path serves both.
+
+**Prediction was not reproducible across calls.** The seeker's output depends on which null
+values get drawn, so `predict` and `predict_proba` could disagree. The draw now comes from a
+fixed inference stream, separate from the one training consumes.
+
+**Perturbation reseeded the global RNG mid-training.** `shuffle_tensor_cols` called
+`torch.manual_seed(seed + epoch)` every epoch, resetting torch's global generator inside the
+training loop, and the resulting seed streams collided (training epoch 1 shared a stream with
+prediction; `conditional_rf`'s per-column offset `seed + epoch + j` self-collided). Each
+perturber now owns a private RNG and touches no global state.
+
+**Tensors were built on mismatched devices.** `pred_nn` built its tensors on CPU with no
+`.to(DEVICE)` while training ran on GPU, mixing two RNG streams in one run. Everything now
+stays on one device.
+
+**Standardisation parameters were thrown away.** `tools.py` fit a `StandardScaler`, used it,
+and dropped it on the floor — leaving pickled results permanently in standardised space with
+no way back to raw units. `x_mean_` / `x_scale_` and `y_mean_` / `y_scale_` now live on the
+model, and `predict` returns regression values in original units.
+
+**Logging silently skipped checkpoints.** `epoch % (n_epochs/5)` is a float modulo and only
+matched when `n_epochs` divided evenly by 5. Replaced with an integer `log_every`.
+
+**`lr` was hardcoded** at 0.001 inside the training function; it and `weight_decay` are now
+constructor arguments.
+
+### Changed
+
+`y` may be a label vector or one-hot — the frozen code required the caller to `argmax` first.
+Class labels need not be contiguous; `classes_` maps them back. `explain()` draws no
+perturbation at all (the mask depends only on `x`), so it is deterministic. Conditional-RF
+sampling is vectorised rather than looping over rows in Python, and caches the training
+leaves so the cost is paid once instead of every epoch.

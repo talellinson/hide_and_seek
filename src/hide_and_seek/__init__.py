@@ -1,0 +1,38 @@
+"""Instance-wise feature selection with a hide-and-seek mask network."""
+
+from hide_and_seek.losses import lambda_schedule, mask_penalty, task_loss, total_loss
+from hide_and_seek.metrics import (
+    classification_metrics,
+    mask_metrics,
+    regression_metrics,
+)
+from hide_and_seek.model import HideAndSeek
+from hide_and_seek.nets import HideAndSeekNet, HideNet, SeekNet
+from hide_and_seek.perturbations import (
+    PERTURBATION_METHODS,
+    ConditionalRFPerturber,
+    MarginalPerturber,
+    Perturber,
+    make_perturber,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "HideAndSeek",
+    "HideAndSeekNet",
+    "HideNet",
+    "SeekNet",
+    "Perturber",
+    "MarginalPerturber",
+    "ConditionalRFPerturber",
+    "make_perturber",
+    "PERTURBATION_METHODS",
+    "lambda_schedule",
+    "task_loss",
+    "mask_penalty",
+    "total_loss",
+    "mask_metrics",
+    "classification_metrics",
+    "regression_metrics",
+]

@@ -1,0 +1,268 @@
+import numpy as np
+import pytest
+import torch
+
+from hide_and_seek import HideAndSeek
+
+RELEVANT = [0, 1]
+N_FEATURES = 6
+
+
+def make_classification(n=600, seed=0):
+    """y depends only on features 0 and 1; the rest are pure noise."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, N_FEATURES))
+    y = (X[:, 0] + X[:, 1] > 0).astype(int)
+    return X, y
+
+
+def make_regression(n=600, seed=0):
+    """Target on a large offset scale, so y-standardisation has to be undone correctly."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, N_FEATURES))
+    y = 500.0 + 100.0 * (3.0 * X[:, 0] - 2.0 * X[:, 1]) + rng.normal(size=n)
+    return X, y
+
+
+def fit_classifier(**overrides):
+    X, y = make_classification()
+    params = dict(
+        task="classification", n_epochs=250, lmbda=0.5, seed=0, device="cpu", verbose=False
+    )
+    params.update(overrides)
+    return HideAndSeek(**params).fit(X, y), X, y
+
+
+# ------------------------------------------------------------------ fitting
+
+
+def test_recovers_the_relevant_features():
+    model, _, _ = fit_classifier()
+    importances = model.feature_importances_
+    assert importances[RELEVANT].min() > importances[2:].max()
+
+
+def test_fit_sets_the_documented_attributes():
+    model, X, _ = fit_classifier()
+
+    assert model.fitted_ is True
+    assert model.n_features_in_ == N_FEATURES
+    assert model.num_classes_ == 2
+    assert np.array_equal(model.classes_, [0, 1])
+    assert model.mask_train_.shape == X.shape
+    assert model.binary_mask_train_.shape == X.shape
+    assert set(np.unique(model.binary_mask_train_)) <= {0.0, 1.0}
+    assert len(model.history_["loss"]) == 250
+    assert model.perturber_.is_fitted
+    assert model.x_train_.shape == X.shape
+
+
+def test_standardisation_parameters_are_kept_on_the_model():
+    model, X, _ = fit_classifier()
+    assert model.x_mean_ == pytest.approx(X.mean(axis=0))
+    assert model.x_scale_ == pytest.approx(X.std(axis=0))
+    # and the perturber's bank is in that same scaled space
+    scaled = model.x_train_.numpy()
+    assert scaled.mean(axis=0) == pytest.approx(np.zeros(N_FEATURES), abs=1e-5)
+
+
+def test_scaling_can_be_turned_off():
+    model, _, _ = fit_classifier(scale_x=False, n_epochs=20)
+    assert model.x_mean_ is None and model.x_scale_ is None
+
+
+def test_history_records_the_lambda_ramp():
+    model, _, _ = fit_classifier(n_epochs=100, lmbda=0.5)
+    ramp = model.history_["lmbda_eff"]
+    assert ramp[0] < 0.001
+    assert ramp[-1] == pytest.approx(0.5)
+
+
+def test_seed_makes_training_reproducible():
+    a, _, _ = fit_classifier(n_epochs=30)
+    b, _, _ = fit_classifier(n_epochs=30)
+    assert np.allclose(a.mask_train_, b.mask_train_)
+
+
+def test_one_hot_targets_match_label_targets():
+    X, y = make_classification()
+    one_hot = np.eye(2)[y]
+    labels = HideAndSeek(n_epochs=30, seed=0, device="cpu", verbose=False).fit(X, y)
+    onehot = HideAndSeek(n_epochs=30, seed=0, device="cpu", verbose=False).fit(X, one_hot)
+    assert np.allclose(labels.mask_train_, onehot.mask_train_)
+
+
+def test_non_contiguous_class_labels_are_mapped_and_restored():
+    X, y = make_classification()
+    model = HideAndSeek(n_epochs=30, seed=0, device="cpu", verbose=False).fit(X, y * 4 + 3)
+    assert np.array_equal(model.classes_, [3, 7])
+    assert set(np.unique(model.predict(X))) <= {3, 7}
+
+
+# ------------------------------------------------------------------ inference
+
+
+def test_explain_is_deterministic():
+    model, X, _ = fit_classifier(n_epochs=30)
+    assert np.array_equal(model.explain(X[:50]), model.explain(X[:50]))
+
+
+def test_explain_is_row_wise_independent():
+    """A single-instance explanation must match that row's mask inside a batch."""
+    model, X, _ = fit_classifier(n_epochs=30)
+    batch = model.explain(X[:20])
+    alone = model.explain(X[3:4])
+    assert np.allclose(alone[0], batch[3], atol=1e-6)
+
+
+def test_explain_sets_mask_attributes():
+    model, X, _ = fit_classifier(n_epochs=30)
+    mask = model.explain(X[:40])
+
+    assert mask.shape == (40, N_FEATURES)
+    assert ((mask > 0) & (mask < 1)).all()
+    assert np.array_equal(model.mask_, mask)
+    assert np.array_equal(model.binary_mask_, (mask > 0.5).astype(float))
+    assert model.pct_selected_ == pytest.approx(model.binary_mask_.mean())
+
+
+def test_explain_binary_flag():
+    model, X, _ = fit_classifier(n_epochs=30)
+    binary = model.explain(X[:10], binary=True)
+    assert set(np.unique(binary)) <= {0.0, 1.0}
+
+
+def test_predict_proba_and_predict():
+    model, X, y = fit_classifier()
+    probs = model.predict_proba(X[:100])
+
+    assert probs.shape == (100, 2)
+    assert probs.sum(axis=1) == pytest.approx(np.ones(100), abs=1e-5)
+    assert (model.predict(X[:100]) == probs.argmax(axis=1)).all()
+    assert (model.predict(X) == y).mean() > 0.75
+
+
+def test_prediction_is_reproducible_across_calls():
+    """The seeker sees a random null, so the draw is fixed per call rather than left free."""
+    model, X, _ = fit_classifier(n_epochs=30)
+    assert np.array_equal(model.predict_proba(X[:50]), model.predict_proba(X[:50]))
+    assert np.array_equal(model.predict(X[:50]), model.predict(X[:50]))
+
+
+def test_regression_predicts_in_original_units():
+    X, y = make_regression()
+    model = HideAndSeek(
+        task="regression", n_epochs=400, lmbda=0.1, seed=0, device="cpu", verbose=False
+    ).fit(X, y)
+
+    assert model.y_mean_ == pytest.approx(y.mean())
+    assert model.y_scale_ == pytest.approx(y.std())
+
+    y_pred = model.predict(X)
+    assert y_pred.shape == (len(X),)
+    # Predictions must come back on the ~500 scale, not the standardised one.
+    assert y_pred.mean() == pytest.approx(y.mean(), rel=0.05)
+    assert model.evaluate(X, y)["r2"] > 0.8
+
+
+def test_regression_scaling_can_be_turned_off():
+    X, y = make_regression()
+    model = HideAndSeek(
+        task="regression", n_epochs=10, scale_y=False, seed=0, device="cpu", verbose=False
+    ).fit(X, y)
+    assert model.y_mean_ is None and model.y_scale_ is None
+
+
+def test_evaluate_reports_prediction_and_mask_scores():
+    model, X, y = fit_classifier()
+    g = np.zeros((len(X), N_FEATURES))
+    g[:, RELEVANT] = 1.0
+
+    scores = model.evaluate(X, y, g=g)
+    assert {"accuracy", "roc_auc", "pr_auc", "pct_selected"} <= set(scores)
+    assert {"tpr_mean", "fdr_mean", "f1"} <= set(scores)
+    assert scores["tpr_mean"] > 80.0
+
+    assert "tpr_mean" not in model.evaluate(X, y)
+
+
+def test_conditional_rf_end_to_end():
+    X, y = make_classification()
+    model = HideAndSeek(
+        n_epochs=30,
+        perturbation="conditional_rf",
+        perturbation_kwargs={"n_estimators": 20, "min_samples_leaf": 20},
+        seed=0,
+        device="cpu",
+        verbose=False,
+    ).fit(X, y)
+    assert model.explain(X[:5]).shape == (5, N_FEATURES)
+    assert model.predict_proba(X[:1]).shape == (1, 2)
+
+
+# ------------------------------------------------------------------ persistence
+
+
+def test_save_load_round_trip(tmp_path):
+    model, X, _ = fit_classifier(n_epochs=30)
+    path = tmp_path / "model.pt"
+    model.save(path)
+
+    loaded = HideAndSeek.load(path, device="cpu")
+
+    assert np.allclose(loaded.explain(X[:20]), model.explain(X[:20]))
+    assert loaded.x_mean_ == pytest.approx(model.x_mean_)
+    assert np.array_equal(loaded.classes_, model.classes_)
+    assert loaded.n_features_in_ == model.n_features_in_
+    assert np.allclose(loaded.mask_train_, model.mask_train_)
+    assert loaded.perturber_.is_fitted
+
+
+# ------------------------------------------------------------------ errors
+
+
+def test_methods_require_fitting_first():
+    model = HideAndSeek(device="cpu", verbose=False)
+    for call in (model.explain, model.predict, model.predict_proba):
+        with pytest.raises(RuntimeError, match="not fitted"):
+            call(np.zeros((2, N_FEATURES)))
+
+
+def test_predict_proba_rejected_for_regression():
+    X, y = make_regression()
+    model = HideAndSeek(
+        task="regression", n_epochs=5, seed=0, device="cpu", verbose=False
+    ).fit(X, y)
+    with pytest.raises(AttributeError, match="classification"):
+        model.predict_proba(X)
+
+
+def test_feature_count_mismatch_is_rejected():
+    model, X, _ = fit_classifier(n_epochs=5)
+    with pytest.raises(ValueError, match="features"):
+        model.explain(X[:, :3])
+
+
+def test_invalid_constructor_arguments():
+    with pytest.raises(ValueError, match="task"):
+        HideAndSeek(task="multilabel")
+    with pytest.raises(ValueError, match="n_epochs"):
+        HideAndSeek(n_epochs=0)
+    with pytest.raises(ValueError, match="lmbda"):
+        HideAndSeek(lmbda=-1)
+
+
+def test_non_finite_input_is_rejected():
+    model = HideAndSeek(device="cpu", verbose=False)
+    X = np.zeros((10, N_FEATURES))
+    X[0, 0] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        model.fit(X, np.zeros(10, dtype=int))
+
+
+def test_summary_and_repr():
+    model, _, _ = fit_classifier(n_epochs=5)
+    assert "not fitted" in HideAndSeek().summary()
+    text = model.summary()
+    assert "perturbation" in text and "scale_x" in text
+    assert "fitted" in repr(model)
