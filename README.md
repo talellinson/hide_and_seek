@@ -10,13 +10,13 @@ genuinely need. What survives is a per-instance feature selection: different row
 different features, which is the point.
 
 The method was first described in *Hide&Seek: Learning to Explain in an End-to-End
-Differentiable Network*. This is a port of the AISTATS 2026 implementation, restructured as
+Differentiable Network*. This is a port of the ICML 2026 implementation, restructured as
 a class to build on — see [Differences from the paper code](#differences-from-the-paper-code).
 
 ## Install
 
 Install into a virtualenv of its own, **not** into the `hide-and-seek` conda env the frozen
-AISTATS 2026 repo runs in:
+ICML 2026 repo runs in:
 
 ```bash
 python -m venv --system-site-packages .venv   # reuses the conda env's torch / scikit-learn
