@@ -1,0 +1,74 @@
+{
+  "config": {
+    "data_seed": 0,
+    "lmbda": 0.3,
+    "model_seed": 0,
+    "n": 10000,
+    "n_epochs": 500,
+    "perturbation": "draw_marginal",
+    "scale_x": true,
+    "task": "classification"
+  },
+  "devices": {
+    "cuda": {
+      "environment": {
+        "gpu": "NVIDIA L4",
+        "numpy": "1.26.4",
+        "python": "3.9.23",
+        "recorded": "2026-08-31 03:00:11 UTC",
+        "scikit_learn": "1.6.1",
+        "torch": "2.7.1+cu128"
+      },
+      "results": {
+        "Syn1": {
+          "accuracy": 0.6133,
+          "f1": 97.81666666421232,
+          "fdr_mean": 0.0,
+          "pct_selected": 0.17736363636363636,
+          "roc_auc": 0.6774456143141133,
+          "tpr_mean": 97.54999951225003
+        },
+        "Syn2": {
+          "accuracy": 0.8117,
+          "f1": 99.99428571303571,
+          "fdr_mean": 0.0,
+          "pct_selected": 0.3636,
+          "roc_auc": 0.8865546939221189,
+          "tpr_mean": 99.98999975002498
+        },
+        "Syn3": {
+          "accuracy": 0.8159,
+          "f1": 99.21999999875138,
+          "fdr_mean": 0.0,
+          "pct_selected": 0.35867272727272725,
+          "roc_auc": 0.9015910183295184,
+          "tpr_mean": 98.63499975341249
+        },
+        "Syn4": {
+          "accuracy": 0.7068,
+          "f1": 97.55749566970783,
+          "fdr_mean": 2.7598333273330913,
+          "pct_selected": 0.3700636363636364,
+          "roc_auc": 0.795192703989993,
+          "tpr_mean": 98.23733307185422
+        },
+        "Syn5": {
+          "accuracy": 0.7128,
+          "f1": 97.21650288471619,
+          "fdr_mean": 2.8828095173106454,
+          "pct_selected": 0.3671,
+          "roc_auc": 0.8034432589039713,
+          "tpr_mean": 97.73133307247956
+        },
+        "Syn6": {
+          "accuracy": 0.7975,
+          "f1": 92.36452369756373,
+          "fdr_mean": 3.3385833279913104,
+          "pct_selected": 0.42558181818181817,
+          "roc_auc": 0.8771448256896422,
+          "tpr_mean": 89.33599982132802
+        }
+      }
+    }
+  }
+}

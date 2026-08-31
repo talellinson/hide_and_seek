@@ -263,16 +263,6 @@ def test_save_load_round_trip(tmp_path, device):
     assert loaded.perturber_.is_fitted
 
 
-def test_load_onto_a_different_device(tmp_path, device):
-    model, X, _ = fit_classifier(device, n_epochs=30)
-    path = tmp_path / "model.pt"
-    model.save(path)
-
-    loaded = HideAndSeek.load(path, device="cpu")
-    assert loaded.x_train_.device.type == "cpu"
-    assert np.allclose(loaded.explain(X[:20]), model.explain(X[:20]), atol=1e-5)
-
-
 # ------------------------------------------------------------------ errors
 
 

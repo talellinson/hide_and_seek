@@ -120,8 +120,49 @@ src/hide_and_seek/
   metrics.py         mask_metrics, classification_metrics, regression_metrics
 ```
 
-`pytest -q` runs the suite. It uses the GPU when one is available — about 30s, against ~11
-minutes on CPU. Force the CPU path with `HNS_TEST_DEVICE=cpu pytest -q`.
+`pytest -q` runs the suite. It needs a CUDA device — the same seed does not give the same
+model on CPU, so there is one device and one set of recorded numbers rather than a second
+set that would have to be kept in step.
+
+## Benchmark baselines
+
+`tests/test_syn_baselines.py` runs the six Syn1–Syn6 benchmarks and checks TPR/FDR/F1 against
+numbers recorded in `tests/baselines/syn_metrics.json`, to 8 decimal places. It is the safety
+net for refactoring: a change meant to preserve behaviour should leave every number untouched.
+
+The tolerance is not as delicate as it looks. Masks are thresholded at 0.5, so the metrics are
+a discrete function of the trained model — either the binary masks come out identical and the
+scores match to full float64 precision, or one row flipped and the scores move in the third
+decimal or sooner. Nothing lands in between, so 1e-8 sits in an empty gap.
+
+Baselines are keyed by the device they were recorded on — the same seed does not give the same
+model on different hardware. A device with no recorded baseline is skipped, with a message
+saying so.
+
+```bash
+python tests/record_syn_baseline.py                  # default CUDA device
+python tests/record_syn_baseline.py --device cuda:1  # a specific GPU
+python tests/record_syn_baseline.py --dry-run        # print the table, write nothing
+```
+
+Re-record only when a behaviour change is intended — the diff on the JSON is then the record
+of exactly what moved. `pytest -m "not slow"` skips these.
+
+Recorded on an NVIDIA L4, 10k train / 10k test, λ=0.3, 500 epochs, seed 0:
+
+| dataset | TPR % | FDR % | F1 % | kept | roc_auc |
+|---|---|---|---|---|---|
+| Syn1 | 97.5500 | 0.0000 | 97.8167 | 0.1774 | 0.6774 |
+| Syn2 | 99.9900 | 0.0000 | 99.9943 | 0.3636 | 0.8866 |
+| Syn3 | 98.6350 | 0.0000 | 99.2200 | 0.3587 | 0.9016 |
+| Syn4 | 98.2373 | 2.7598 | 97.5575 | 0.3701 | 0.7952 |
+| Syn5 | 97.7313 | 2.8828 | 97.2165 | 0.3671 | 0.8034 |
+| Syn6 | 89.3360 | 3.3386 | 92.3645 | 0.4256 | 0.8771 |
+
+Syn1–Syn3 use a single mechanism, so every row depends on the same features. Syn4–Syn6 switch
+between two mechanisms on the sign of feature 10, so *which* features matter changes per row —
+that is what the instance-wise mask has to recover, and the FDR there is the cost of also
+having to identify the switch feature itself.
 
 ## Differences from the paper code
 
