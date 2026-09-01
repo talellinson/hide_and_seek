@@ -419,8 +419,7 @@ def test_collapse_report_contents(device):
     report = model.collapse_report()
     assert set(report) == {
         "collapsed", "baseline_gap", "threshold", "check_enabled", "shrinkage",
-        "growth_ratio", "expansion", "mask_mean_initial", "mask_mean_peak",
-        "mask_mean_final", "peak_epoch", "free_epochs", "seed", "lmbda", "n_epochs",
+        "mask_mean_initial", "mask_mean_final", "seed", "lmbda", "n_epochs",
     }
     assert report["check_enabled"] is True
     assert report["baseline_gap"] == pytest.approx(model.baseline_gap_)

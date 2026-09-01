@@ -31,10 +31,6 @@ _TASKS = ("classification", "regression")
 #
 #     gap = score(unmasked reference) - score(hide-and-seek)
 #
-# Being relative to what the data itself supports is what makes this portable. Healthy runs
-# score at or below zero -- the masked model usually *beats* the unmasked one, because
-# masking regularises -- so a clearly positive gap is the alarm.
-#
 # Calibrated over 240 runs (6 synthetic benchmarks x 20 seeds x 2 data generators). Exactly
 # one was a severe collapse: gap +0.2087, against +0.0212 for the worst of the other 239.
 #
@@ -43,11 +39,10 @@ _TASKS = ("classification", "regression")
 # a problem needing 2 features in 11 correctly shrinks and never grows, and one needing 2 in
 # 100 correctly shrinks to near nothing. Both would be flagged. See
 # `experiments/collapse/README.md` for the measurements.
-_COLLAPSE_FREE_FRACTION = 0.05
 
 
 class MaskCollapseWarning(UserWarning):
-    """The hider never expanded its mask, so the selection is probably meaningless."""
+    """Masking cost predictive power, so this run's selection is probably meaningless."""
 
 
 _PARAM_NAMES = (
@@ -143,14 +138,10 @@ class HideAndSeek:
     n_features_in_, num_classes_, classes_
     perturber_ : Perturber
         Fitted perturber; its ``reference_`` is the (scaled) training set it draws from.
-    mask_expansion_ : float
-        Peak mask size over training divided by its size at initialisation. Reported for
-        context; the verdict does not use it, because how far the mask gets depends on how
-        many steps it had.
-    mask_shrinkage_, mask_growth_ratio_, mask_expansion_ : float
-        Shape of the mask's trajectory, reported for context only. None of them is used for
-        the verdict: whether a healthy mask grows or shrinks depends on the dataset's target
-        sparsity, not on the run's health.
+    mask_shrinkage_ : float
+        Final mask size over its size at initialisation. Context only -- it is not the
+        verdict, because how far a healthy mask shrinks depends on the dataset's target
+        sparsity rather than on the run's health.
     baseline_net_ : SeekNet or None
         The unmasked reference, when ``collapse_check`` is on.
     baseline_gap_ : float or None
@@ -238,8 +229,6 @@ class HideAndSeek:
         self.mask_ = None
         self.binary_mask_ = None
         self.pct_selected_ = None
-        self.mask_expansion_ = None
-        self.mask_growth_ratio_ = None
         self.mask_shrinkage_ = None
         self.baseline_net_ = None
         self.baseline_gap_ = None
@@ -437,7 +426,7 @@ class HideAndSeek:
 
         self.mask_train_ = self._masks_from_scaled(x_t)
         self.binary_mask_train_ = (self.mask_train_ > self.mask_threshold).astype(float)
-        self._record_mask_trajectory()
+        self._record_mask_shrinkage()
         if self.collapse_check:
             self.baseline_net_ = self._fit_baseline(x_t, y_t, output_dim, device)
         return self
@@ -462,23 +451,11 @@ class HideAndSeek:
 
     # ------------------------------------------------------------- collapse check
 
-    def _record_mask_trajectory(self) -> None:
-        """Shape statistics for the mask over training. Context only, never a verdict."""
+    def _record_mask_shrinkage(self) -> None:
+        """How far the mask ended up from where it started. Context for a flagged run."""
         mask_mean = self.history_["mask_mean"]
         initial = mask_mean[0]
-        self.mask_expansion_ = float(max(mask_mean) / initial) if initial > 0 else float("nan")
-
-        free = self._free_epochs()
-        grew = [b > a for a, b in zip(mask_mean, mask_mean[1:])][: max(free - 1, 0)]
-        self.mask_growth_ratio_ = float(sum(grew) / len(grew)) if grew else float("nan")
         self.mask_shrinkage_ = float(mask_mean[-1] / initial) if initial > 0 else float("nan")
-
-    def _free_epochs(self) -> int:
-        """Epochs whose sparsity penalty was small enough for the mask to grow freely."""
-        if self.lmbda <= 0:
-            return 0  # no penalty at all, so there is no collapse of this kind to detect
-        ceiling = _COLLAPSE_FREE_FRACTION * self.lmbda
-        return sum(1 for lam in self.history_["lmbda_eff"] if lam <= ceiling)
 
     def _baseline_score(self, X, y) -> float:
         """The unmasked reference's score on ``X``, in the same units as the model's own."""
@@ -523,13 +500,8 @@ class HideAndSeek:
             "threshold": self.collapse_gap_threshold,
             "check_enabled": self.collapse_check,
             "shrinkage": self.mask_shrinkage_,
-            "growth_ratio": self.mask_growth_ratio_,
-            "expansion": self.mask_expansion_,
             "mask_mean_initial": mask_mean[0],
-            "mask_mean_peak": max(mask_mean),
             "mask_mean_final": mask_mean[-1],
-            "peak_epoch": int(max(range(len(mask_mean)), key=mask_mean.__getitem__)),
-            "free_epochs": self._free_epochs(),
             "seed": self.seed,
             "lmbda": self.lmbda,
             "n_epochs": self.n_epochs,
@@ -638,8 +610,6 @@ class HideAndSeek:
                     "history_": self.history_,
                     "mask_train_": self.mask_train_,
                     "binary_mask_train_": self.binary_mask_train_,
-                    "mask_expansion_": self.mask_expansion_,
-                    "mask_growth_ratio_": self.mask_growth_ratio_,
                     "mask_shrinkage_": self.mask_shrinkage_,
                     "baseline_state_dict": (None if self.baseline_net_ is None
                                             else self.baseline_net_.state_dict()),
@@ -735,8 +705,7 @@ class HideAndSeek:
             )
             lines.append(f"  final loss    : {self.history_['loss'][-1]:.4f}")
             lines.append(
-                f"  mask size     : ended at {self.mask_shrinkage_:.0%} of initial, "
-                f"peaked at {self.mask_expansion_:.2f}x"
+                f"  mask size     : ended at {self.mask_shrinkage_:.0%} of its initial size"
             )
             if not self.collapse_check:
                 verdict = "not checked (collapse_check=False)"
