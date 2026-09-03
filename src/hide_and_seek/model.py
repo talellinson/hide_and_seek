@@ -481,7 +481,7 @@ class HideAndSeek:
                 f"(threshold {self.collapse_gap_threshold}), so masking cost predictive power "
                 "rather than merely removing noise. The hider appears to have given up "
                 "informative features, making this run's selection unreliable. Refitting with "
-                "a different seed usually resolves it.\n"
+                "a different seed or lower lambda usually resolves it.\n"
                 f"  config    : seed={self.seed}, lmbda={self.lmbda}, "
                 f"n_epochs={self.n_epochs}, perturbation={self.perturbation!r}\n"
                 f"  mask size : ended at {self.mask_shrinkage_:.1%} of its initial size",

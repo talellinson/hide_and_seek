@@ -8,3 +8,17 @@ dist/
 *.pt
 *.pkl
 .venv/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# secrets / local config
+.env
+.env.*
+
+# logs & coverage
+*.log
+.coverage
+htmlcov/
