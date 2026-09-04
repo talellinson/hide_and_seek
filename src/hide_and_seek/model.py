@@ -4,7 +4,12 @@ Two networks are trained jointly against one objective. The hider proposes a sof
 the input features; the seeker sees a mixture of the true features (where the mask is on)
 and null draws from a perturber (where it is off), and has to predict the target from it.
 A penalty on how much the mask keeps forces the hider to give up every feature the seeker
-does not genuinely need, so the mask it settles on is a per-instance feature selection.
+does not genuinely need, so the mask it settles on is a feature selection.
+
+``feature_selection`` decides whose selection it is. The default, ``'instancewise'``, reads a
+mask off each instance, so which features matter may change from row to row. ``'global'``
+learns a single mask vector shared by the whole dataset, which is the right question to ask
+when the answer is meant to be one feature subset rather than one per row.
 """
 
 from __future__ import annotations
@@ -17,12 +22,36 @@ import torch
 
 from hide_and_seek.losses import lambda_schedule, task_loss, total_loss
 from hide_and_seek.metrics import classification_metrics, mask_metrics, regression_metrics
-from hide_and_seek.nets import HideAndSeekNet, SeekNet
+from hide_and_seek.nets import FEATURE_SELECTIONS, HideAndSeekNet, SeekNet
 from hide_and_seek.perturbations import Perturber, make_perturber
 
 __all__ = ["HideAndSeek", "MaskCollapseWarning"]
 
 _TASKS = ("classification", "regression")
+
+# Temperature the two hiders default to when none is given. The instance-wise hider is an MLP
+# whose output logit is a composition of many parameters, so it moves fast enough at 1.0. A
+# global mask value is a single parameter, and Adam moves one parameter by at most about ``lr``
+# per step whatever its gradient, so its logit can travel only ~n_epochs * lr over a run --
+# 0.5 at the defaults. Dividing by a smaller temperature leaves that step in ``logits``
+# unchanged (Adam is invariant to a constant gradient rescale) while multiplying the effective
+# logit's travel by 1/T, which is what lets the mask reach 0/1.
+#
+# Measured over Syn1-Syn3 x 3 seeds at the defaults (500 epochs, lr=1e-3, lmbda=0.3):
+#
+#     T      mask range        roc_auc (Syn1/Syn2/Syn3)
+#     1.0    [0.30, 0.65]      0.643 / 0.798 / 0.839
+#     0.2    [0.04, 0.89]      0.685 / 0.885 / 0.899
+#     0.1    [0.01, 0.93]      0.688 / 0.890 / 0.903
+#     0.05   [0.00, 0.94]      0.687 / 0.890 / 0.904
+#
+# 0.1 is where saturation and accuracy both plateau. Which features get selected was in fact
+# correct at every temperature -- the ordering survives even when the mask sits near 0.5 -- but
+# a mask stuck in [0.30, 0.65] means the seeker never sees a clean feature, which is what costs
+# the AUC, and it makes the mask unreadable as a selection until it is thresholded. Raising
+# ``lr`` for the hider alone would buy the same travel; it was not taken, because it needs a
+# second knob to say what temperature already says.
+_DEFAULT_MASK_TEMPERATURE = {"instancewise": 1.0, "global": 0.1}
 
 # A collapsed run is one where the hider gave up the informative features instead of pruning
 # the useless ones, leaving a selection that means nothing. It is detected by asking what the
@@ -47,6 +76,7 @@ class MaskCollapseWarning(UserWarning):
 
 _PARAM_NAMES = (
     "task",
+    "feature_selection",
     "lmbda",
     "n_epochs",
     "hide_hidden_dim",
@@ -73,11 +103,16 @@ _PARAM_NAMES = (
 
 
 class HideAndSeek:
-    """Instance-wise feature selection by masking against a null.
+    """Feature selection by masking against a null, per instance or once for the dataset.
 
     Parameters
     ----------
     task : {'classification', 'regression'}
+    feature_selection : {'instancewise', 'global'}
+        Whether the hider reads a mask off each instance, or learns one mask vector shared by
+        every instance. Global selection replaces the hider MLP with a single logit per
+        feature, so ``hide_hidden_dim`` and ``hide_num_hidden_layers`` are unused, and
+        ``explain`` returns the same row for every instance.
     lmbda : float
         Weight on the mask-size penalty. The main knob: higher means sparser masks. Retune
         it per dataset -- 0.3 suits the 11-feature synthetic benchmark in ``examples/``,
@@ -99,8 +134,18 @@ class HideAndSeek:
         default of 1.0 it reaches full strength exactly on the final epoch.
     lmbda_exponent : float
         Shape of that ramp; 2.0 is quadratic.
-    mask_temperature : float
-        Divides the hider's logits before the sigmoid. Below 1.0 sharpens toward hard 0/1.
+    mask_temperature : float, optional
+        Divides the hider's logits before the sigmoid; below 1.0 sharpens toward hard 0/1.
+        Defaults to 1.0 for instance-wise selection and 0.1 for global. The global default is
+        lower because a global mask value is a single parameter, and Adam moves one parameter
+        by at most about ``lr`` per step whatever its gradient: at 1.0 its logit travels only
+        ~``n_epochs * lr`` over a default run, and the mask is measured stuck in [0.30, 0.65].
+        The temperature divides into the gradient as well, and Adam is invariant to a constant
+        gradient rescale, so the step in the logit is unchanged while the effective logit
+        travels ten times as far -- enough to reach 0/1. Both settings pick the same features
+        on Syn1-Syn3; the saturated one is worth 0.05-0.09 roc_auc, because a mask near 0.5
+        never lets the seeker see a clean feature. See the note beside
+        ``_DEFAULT_MASK_TEMPERATURE`` for the measurements.
     mask_threshold : float
         Cut used to binarise soft masks.
     collapse_check : bool
@@ -131,8 +176,12 @@ class HideAndSeek:
     y_mean_, y_scale_ : float or None
         Target standardisation, regression only.
     mask_train_, binary_mask_train_ : ndarray of shape (n_train, n_features)
+        Every row is the same under global selection.
     feature_importances_ : ndarray
-        Column means of ``mask_train_`` -- how often each feature is kept overall.
+        Column means of ``mask_train_`` -- how often each feature is kept overall. Under global
+        selection this is the mask itself, since the rows it averages are identical.
+    global_mask_ : ndarray of shape (n_features,)
+        The one soft mask shared by every instance. Global selection only.
     history_ : dict of lists
         Per-epoch ``loss``, ``task_loss``, ``mask_mean`` and ``lmbda_eff``.
     n_features_in_, num_classes_, classes_
@@ -159,6 +208,7 @@ class HideAndSeek:
     def __init__(
         self,
         task: str = "classification",
+        feature_selection: str = "instancewise",
         lmbda: float = 0.3,
         n_epochs: int = 500,
         hide_hidden_dim: int = 32,
@@ -171,7 +221,7 @@ class HideAndSeek:
         weight_decay: float = 0.0,
         lmbda_warmup: float = 1.0,
         lmbda_exponent: float = 2.0,
-        mask_temperature: float = 1.0,
+        mask_temperature: Optional[float] = None,
         mask_threshold: float = 0.5,
         collapse_check: bool = False,
         collapse_gap_threshold: float = 0.1,
@@ -184,12 +234,18 @@ class HideAndSeek:
     ):
         if task not in _TASKS:
             raise ValueError(f"task must be one of {_TASKS}, got {task!r}")
+        if feature_selection not in FEATURE_SELECTIONS:
+            raise ValueError(
+                f"feature_selection must be one of {FEATURE_SELECTIONS}, "
+                f"got {feature_selection!r}"
+            )
         if n_epochs < 1:
             raise ValueError(f"n_epochs must be >= 1, got {n_epochs}")
         if lmbda < 0:
             raise ValueError(f"lmbda must be >= 0, got {lmbda}")
 
         self.task = task
+        self.feature_selection = feature_selection
         self.lmbda = lmbda
         self.n_epochs = n_epochs
         self.hide_hidden_dim = hide_hidden_dim
@@ -239,6 +295,17 @@ class HideAndSeek:
     @property
     def is_classification(self) -> bool:
         return self.task == "classification"
+
+    @property
+    def is_global(self) -> bool:
+        return self.feature_selection == "global"
+
+    @property
+    def mask_temperature_(self) -> float:
+        """The temperature actually used, resolving ``None`` to the per-mode default."""
+        if self.mask_temperature is not None:
+            return float(self.mask_temperature)
+        return _DEFAULT_MASK_TEMPERATURE[self.feature_selection]
 
     @property
     def x_train_(self) -> torch.Tensor:
@@ -363,7 +430,8 @@ class HideAndSeek:
             seek_hidden_dim=self.seek_hidden_dim,
             hide_num_hidden_layers=self.hide_num_hidden_layers,
             seek_num_hidden_layers=self.seek_num_hidden_layers,
-            mask_temperature=self.mask_temperature,
+            mask_temperature=self.mask_temperature_,
+            feature_selection=self.feature_selection,
         ).to(device)
 
         x_t = self._to_tensor(X_scaled, device)
@@ -512,7 +580,9 @@ class HideAndSeek:
     def _masks_from_scaled(self, x_t: torch.Tensor) -> np.ndarray:
         self.net_.eval()
         with torch.no_grad():
-            return self.net_.hide(x_t).cpu().numpy()
+            # contiguous(): the global hider hands back one row expanded n times, and without
+            # this the array would share that row's memory across every row of the copy.
+            return self.net_.hide(x_t).cpu().contiguous().numpy()
 
     def _prepare(self, X) -> torch.Tensor:
         self._check_fitted()
@@ -520,9 +590,12 @@ class HideAndSeek:
         return self._to_tensor(self._transform_x(X), self.x_train_.device)
 
     def explain(self, X, binary: bool = False) -> np.ndarray:
-        """Soft mask for each row of ``X`` -- the per-instance feature selection.
+        """Soft mask for each row of ``X`` -- the feature selection.
 
         The mask depends only on ``X``, so this is deterministic: no perturbation is drawn.
+        Under global selection it does not depend on ``X`` at all, so every row comes back the
+        same; the shape is kept per-row so that scoring against a per-row ground truth still
+        works and shows what one shared mask can and cannot do.
         Also stores ``mask_``, ``binary_mask_`` and ``pct_selected_``.
         """
         mask = self._masks_from_scaled(self._prepare(X))
@@ -643,7 +716,8 @@ class HideAndSeek:
             seek_hidden_dim=model.seek_hidden_dim,
             hide_num_hidden_layers=model.hide_num_hidden_layers,
             seek_num_hidden_layers=model.seek_num_hidden_layers,
-            mask_temperature=model.mask_temperature,
+            mask_temperature=model.mask_temperature_,
+            feature_selection=model.feature_selection,
         )
         net.load_state_dict(blob["state_dict"])
         model.net_ = net.to(target)
@@ -672,9 +746,23 @@ class HideAndSeek:
         self._check_fitted()
         return self.mask_train_.mean(axis=0)
 
+    @property
+    def global_mask_(self) -> np.ndarray:
+        """The single soft mask shared by every instance. Global selection only."""
+        if not self.is_global:
+            raise AttributeError(
+                "global_mask_ is only available for feature_selection='global'. "
+                "Instance-wise masks are per row: use explain(X) or mask_train_."
+            )
+        self._check_fitted()
+        with torch.no_grad():
+            return self.net_.hide.mask().cpu().numpy()
+
     def summary(self) -> str:
         """A readable dump of configuration and fitted state."""
-        lines = [f"HideAndSeek(task={self.task!r})"]
+        lines = [
+            f"HideAndSeek(task={self.task!r}, feature_selection={self.feature_selection!r})"
+        ]
         if not self.fitted_:
             lines.append("  not fitted")
         else:
@@ -682,8 +770,13 @@ class HideAndSeek:
                 f"  data          : {self.x_train_.shape[0]} x {self.n_features_in_}"
                 + (f", {self.num_classes_} classes" if self.is_classification else "")
             )
+            hider = (
+                f"global ({self.n_features_in_} logits)"
+                if self.is_global
+                else f"{self.hide_hidden_dim}x{self.hide_num_hidden_layers}"
+            )
             lines.append(
-                f"  architecture  : hide {self.hide_hidden_dim}x{self.hide_num_hidden_layers}"
+                f"  architecture  : hide {hider} (T={self.mask_temperature_})"
                 f", seek {self.seek_hidden_dim}x{self.seek_num_hidden_layers}"
             )
             lines.append(
@@ -723,6 +816,7 @@ class HideAndSeek:
     def __repr__(self) -> str:
         state = "fitted" if self.fitted_ else "unfitted"
         return (
-            f"HideAndSeek(task={self.task!r}, lmbda={self.lmbda}, "
+            f"HideAndSeek(task={self.task!r}, "
+            f"feature_selection={self.feature_selection!r}, lmbda={self.lmbda}, "
             f"n_epochs={self.n_epochs}, perturbation={self.perturbation!r}, {state})"
         )

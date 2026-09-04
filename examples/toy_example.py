@@ -8,7 +8,7 @@ per instance. Syn1-Syn3 use a single mechanism throughout.
 Ground truth ``g`` marks, for each row, exactly which features drive that row's label --
 so TPR/FDR/F1 below score the masks themselves, not just predictive accuracy.
 
-Run with:  python examples/toy_example.py [--dataset Syn4]
+Run with:  python examples/toy_example.py [--dataset Syn4] [--feature-selection global]
 """
 
 import argparse
@@ -34,6 +34,12 @@ def parse_args():
     parser.add_argument("--n", type=int, default=10_000, help="rows per split")
     parser.add_argument("--seed", type=int, default=0, help="data and model seed")
     parser.add_argument("--lmbda", type=float, default=0.3, help="mask penalty weight")
+    parser.add_argument(
+        "--feature-selection",
+        default="instancewise",
+        choices=("instancewise", "global"),
+        help="a mask per instance, or one mask for the whole dataset",
+    )
     return parser.parse_args()
 
 
@@ -47,6 +53,7 @@ def main():
 
     model = HideAndSeek(
         task="classification",
+        feature_selection=args.feature_selection,
         lmbda=args.lmbda,          # tuned for these datasets; retune for your own
         n_epochs=500,
         perturbation="draw_marginal",
@@ -56,6 +63,7 @@ def main():
 
     print()
     print(f"dataset           {args.dataset}")
+    print(f"selection         {args.feature_selection}")
     print(model.summary())
 
     scores = model.evaluate(x_test, y_test, g=g_test)
@@ -77,6 +85,8 @@ def main():
 
     # For the switched datasets the selection is per instance: the two halves should
     # disagree about which features matter, which is the whole reason for a mask per row.
+    # A global run prints the same numbers for both halves -- one mask cannot say two things,
+    # which is the ceiling rather than a bug.
     below_rows = x_test[:, switch] < 0
     above_rows = ~below_rows
     switched = not np.array_equal(g_test[below_rows].max(axis=0), g_test[above_rows].max(axis=0))

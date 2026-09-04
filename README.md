@@ -1,13 +1,17 @@
 # hide-and-seek
 
-Instance-wise feature selection with a mask network.
+Feature selection with a mask network, per instance or once for the whole dataset.
 
 Two networks train jointly against one objective. The **hider** proposes a soft mask over the
 input features. The **seeker** sees a mixture — the true value where the mask is on, a "null"
 draw from a perturber where it is off — and has to predict the target from that. A penalty on
 how much the mask keeps forces the hider to surrender every feature the seeker does not
-genuinely need. What survives is a per-instance feature selection: different rows can select
-different features, which is the point.
+genuinely need.
+
+What survives is a feature selection. By default it is per instance: different rows can select
+different features, which is the point of asking a network for the mask. Set
+`feature_selection="global"` and the hider becomes a single vector instead, giving one feature
+subset for the whole dataset — see [Global selection](#global-selection).
 
 The method was first described in *Hide&Seek: Learning to Explain in an End-to-End
 Differentiable Network*. This is a port of the ICML 2026 implementation, restructured as
@@ -70,6 +74,40 @@ silently. Accuracy and the mask metrics are unaffected.
 
 `python examples/toy_example.py` runs the whole thing on the Syn4 benchmark.
 
+### Global selection
+
+`feature_selection="global"` swaps the hider MLP for a single learnable vector, so one mask is
+shared by the whole dataset instead of one being read off each instance:
+
+```python
+hs = HideAndSeek(feature_selection="global", lmbda=0.3, n_epochs=500, seed=0)
+hs.fit(x_train, y_train)
+
+hs.global_mask_        # (p,) the one soft mask
+hs.explain(x_test)     # (n, p) still — every row identical
+```
+
+The mask is `sigmoid(theta / T)` and the penalty is its mean over the `p` features, which is
+the same `[0, 1]` scale the instance-wise penalty uses, so `lmbda` carries over between modes
+(its best *value* still needs retuning per dataset). The per-row shape is kept so `evaluate`,
+`mask_metrics` and `g` all keep working — scoring one shared mask against per-instance ground
+truth is exactly how you see what a global selection can and cannot express.
+
+**`mask_temperature` defaults to 0.1 here rather than 1.0**, and that matters more than it
+looks. A global mask value is a single parameter, and Adam moves one parameter by at most
+about `lr` per step whatever its gradient — so at `T=1.0` its logit travels only `n_epochs *
+lr` over a run and the mask is measured stuck in `[0.30, 0.65]`, never separating. Temperature
+divides into the gradient too, and Adam is invariant to a constant gradient rescale, so the
+step in the logit is unchanged while the *effective* logit travels `1/T` times as far. Across
+Syn1–Syn3 the two settings pick the same features — the ordering survives even near 0.5 — but
+saturating is worth 0.05–0.09 `roc_auc`, because a mask at 0.5 never lets the seeker see a
+clean feature. Giving the hider its own learning rate buys the same travel; it was not added,
+because it needs a second knob to say what temperature already says.
+
+Syn4–Syn6 switch which features matter on the sign of feature 10, so no single global mask can
+be right on them — they are the instance-wise benchmarks, and a global run on them shows the
+ceiling rather than a bug.
+
 ### What you get back
 
 | Attribute | |
@@ -77,6 +115,7 @@ silently. Accuracy and the mask metrics are unaffected.
 | `mask_`, `binary_mask_`, `pct_selected_` | the most recent `explain` |
 | `mask_train_`, `binary_mask_train_` | masks over the training set |
 | `feature_importances_` | column means of `mask_train_` — how often each feature survives |
+| `global_mask_` | the one shared mask, `feature_selection="global"` only |
 | `x_mean_`, `x_scale_` | feature standardisation actually applied (`None` if off) |
 | `y_mean_`, `y_scale_` | target standardisation, regression only |
 | `history_` | per-epoch `loss`, `task_loss`, `mask_mean`, `lmbda_eff` |
@@ -101,7 +140,11 @@ ramps up, reaching full strength at the end of training by default. Set `lmbda_w
 reach it halfway and hold.
 
 `mask_temperature` divides the hider's logits before the sigmoid — below 1.0 pushes masks
-toward hard 0/1.
+toward hard 0/1. It defaults to 1.0 instance-wise and 0.1 for global selection, for the reason
+in [Global selection](#global-selection).
+
+`feature_selection` chooses between a mask per instance (`"instancewise"`, the default) and one
+mask for the dataset (`"global"`).
 
 ## Detecting a collapsed run
 
@@ -172,7 +215,7 @@ To add a method, subclass `Perturber` and implement `_fit` / `_sample`, then reg
 ```
 src/hide_and_seek/
   model.py           HideAndSeek — the class you use
-  nets.py            HideNet, SeekNet, HideAndSeekNet
+  nets.py            HideNet, GlobalHideNet, SeekNet, HideAndSeekNet
   perturbations.py   Perturber, MarginalPerturber, ConditionalRFPerturber
   losses.py          lambda_schedule, task_loss, total_loss
   metrics.py         mask_metrics, classification_metrics, regression_metrics

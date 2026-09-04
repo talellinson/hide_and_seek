@@ -1,4 +1,4 @@
-"""Instance-wise feature selection with a hide-and-seek mask network.
+"""Feature selection with a hide-and-seek mask network, per instance or per dataset.
 
 The method was first described in "Hide&Seek: Learning to Explain in an End-to-End
 Differentiable Network".
@@ -11,7 +11,7 @@ from hide_and_seek.metrics import (
     regression_metrics,
 )
 from hide_and_seek.model import HideAndSeek, MaskCollapseWarning
-from hide_and_seek.nets import HideAndSeekNet, HideNet, SeekNet
+from hide_and_seek.nets import GlobalHideNet, HideAndSeekNet, HideNet, SeekNet
 from hide_and_seek.perturbations import (
     PERTURBATION_METHODS,
     ConditionalRFPerturber,
@@ -27,6 +27,7 @@ __all__ = [
     "MaskCollapseWarning",
     "HideAndSeekNet",
     "HideNet",
+    "GlobalHideNet",
     "SeekNet",
     "Perturber",
     "MarginalPerturber",
