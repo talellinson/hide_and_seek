@@ -8,7 +8,7 @@ from hide_and_seek.metrics import classification_metrics
 
 def data(ds, seed, generator):
     if generator == "frozen": return make_data(ds, seed)
-    sys.path.insert(0, "/home/tyellins/projects/hide_and_seek/tests")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests"))
     import synthetic
     xtr,ytr,_ = synthetic.generate(ds, n=10_000, seed=seed)
     xte,yte,g = synthetic.generate(ds, n=10_000, seed=seed+1)

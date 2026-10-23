@@ -42,7 +42,7 @@ frozen one no matter that `repo_paths.py` puts the frozen root at `sys.path[0]`:
 
 ```
 ImportError: cannot import name 'train_nn' from 'hide_and_seek.model'
-             (/home/tyellins/projects/hide_and_seek/src/hide_and_seek/model.py)
+             (~/projects/hide_and_seek/src/hide_and_seek/model.py)
 ```
 
 Neither `PYTHONPATH` nor `sys.path.insert` can fix that — position is not what decides it.

@@ -9,7 +9,7 @@ import importlib.util
 import json
 from pathlib import Path
 
-FROZEN_ROOT = Path("/home/tyellins/projects/causal_flow/event_causality/AISTATS_2026")
+FROZEN_ROOT = Path.home() / "projects/causal_flow/event_causality/AISTATS_2026"
 DATASETS = ["Syn1", "Syn2", "Syn3", "Syn4", "Syn5", "Syn6"]
 
 _DG = None

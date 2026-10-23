@@ -15,7 +15,7 @@ import pytest
 from synthetic import data_generation_hs as dg
 
 FROZEN_PATH = Path(
-    "/home/tyellins/projects/causal_flow/event_causality/AISTATS_2026/utils/Data_Generation.py"
+    Path.home() / "projects/causal_flow/event_causality/AISTATS_2026/utils/Data_Generation.py"
 )
 SEEDS = (0, 1, 2)
 N = 10_000

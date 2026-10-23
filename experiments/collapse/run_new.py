@@ -48,7 +48,7 @@ class FrozenMarginalPerturber(Perturber):
 
 def make_data_new_generator(dataset, seed, n=10_000):
     """The new repo's own generator (tests/synthetic.py), same train/test seed convention."""
-    sys.path.insert(0, "/home/tyellins/projects/hide_and_seek/tests")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests"))
     import synthetic
     xtr, ytr, _ = synthetic.generate(dataset, n=n, seed=seed)
     xte, yte, g = synthetic.generate(dataset, n=n, seed=seed + 1)

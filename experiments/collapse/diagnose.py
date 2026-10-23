@@ -29,7 +29,7 @@ def run(dataset, seed, device="cuda", lmbda=LMBDA, n_epochs=EPOCHS, generator="f
     if generator == "frozen":
         xtr, ytr, xte, yte, g = make_data(dataset, seed)
     else:
-        sys.path.insert(0, "/home/tyellins/projects/hide_and_seek/tests")
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tests"))
         import synthetic
         xtr, ytr, _ = synthetic.generate(dataset, n=10_000, seed=seed)
         xte, yte, g = synthetic.generate(dataset, n=10_000, seed=seed + 1)
