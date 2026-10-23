@@ -22,3 +22,6 @@ dist/
 *.log
 .coverage
 htmlcov/
+
+# local claude permissions (machine-specific)
+.claude/settings.local.json
