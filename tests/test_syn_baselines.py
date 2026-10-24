@@ -8,19 +8,22 @@ model: either the binary masks come out identical and the scores match to full f
 precision, or a row flipped and the scores move in the third decimal or sooner. The 1e-8
 tolerance sits in the empty gap between those two outcomes.
 
-Baselines are keyed by the device they were recorded on -- the same seed does not give the
-same model on different hardware. Record one with::
+Baselines are keyed by the GPU model they were recorded on (`torch.cuda.get_device_name`): the
+same seed gives the same model on another card of the same model, but not on a different model
+(an L4, an L40 and a Blackwell RTX PRO 6000 differ). Record one on each GPU model you test on::
 
     python tests/record_syn_baseline.py
 
-Intentional behaviour changes mean re-recording, and the diff on the JSON is the record of
-what moved.
+Intentional behaviour changes mean re-recording on every GPU model, and the diff on the JSON is
+the record of what moved. `syn_seed_spread.py` shows how far the numbers move across seeds,
+which is the yardstick for a difference between GPU models.
 """
 
 import json
 import pathlib
 
 import pytest
+import torch
 
 from hide_and_seek import HideAndSeek
 from synthetic import DATASETS, train_test
@@ -42,6 +45,11 @@ RUN_CONFIG = {
 
 TRACKED_METRICS = ("tpr_mean", "fdr_mean", "f1", "pct_selected", "accuracy", "roc_auc")
 TOLERANCE = 1e-8
+
+
+def gpu_name(device):
+    """The baseline key for a device: its GPU model."""
+    return torch.cuda.get_device_name(torch.device(device))
 
 
 def run_benchmark(dataset, device, config=RUN_CONFIG):
@@ -98,13 +106,14 @@ def expected(baseline, device):
             f"  current : {RUN_CONFIG}\n"
             "Re-record with `python tests/record_syn_baseline.py`."
         )
-    if device not in baseline["devices"]:
+    gpu = gpu_name(device)
+    if gpu not in baseline["devices"]:
         pytest.skip(
-            f"No baseline recorded for device {device!r} (have: "
+            f"No baseline recorded for this GPU, {gpu!r} (have: "
             f"{sorted(baseline['devices'])}). Record one with "
             f"`python tests/record_syn_baseline.py --device {device}`."
         )
-    return baseline["devices"][device]["results"]
+    return baseline["devices"][gpu]["results"]
 
 
 @pytest.fixture(scope="session")
@@ -148,7 +157,8 @@ def test_switched_datasets_stay_in_a_sensible_range(measured):
 
     The exact comparison above pins every digit, but it is only as good as whatever was last
     recorded. These bounds are deliberately wide -- Syn6 (the hardest pairing, sums of squares
-    against the sinusoid) sits near 89% TPR, the others near 98%.
+    against the sinusoid) lands near 89% or near 97-99% TPR depending on the seed and the GPU
+    model (seed 0: 89% on an L4, 97% on an L40 or Blackwell); the others sit near 98%.
     """
     for dataset in ("Syn4", "Syn5", "Syn6"):
         assert measured[dataset]["tpr_mean"] > 85.0, dataset

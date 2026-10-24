@@ -13,7 +13,8 @@ def device() -> str:
     """The device tests run on.
 
     GPU only. Results are not reproducible across devices -- the same seed gives a different
-    model on CPU -- so there is one device and one set of recorded baselines.
+    model on CPU, and on a different GPU model -- so baselines are recorded per GPU model
+    (see test_syn_baselines.py).
     """
     if not torch.cuda.is_available():
         pytest.skip("These tests require a CUDA device.")
