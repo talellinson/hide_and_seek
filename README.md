@@ -315,13 +315,19 @@ path serves both.
 
 **Prediction was not reproducible across calls.** The seeker's output depends on which null
 values get drawn, so `predict` and `predict_proba` could disagree. The draw now comes from a
-fixed inference stream, separate from the one training consumes.
+fixed inference stream, separate from the one training consumes. (That stream is `seed + 1`,
+which is also the *training* stream of a model with seed `seed + 1`: a seed's validation draw is the
+first rows of the next seed's epoch-0 training draw on the same bank. Each model's own training and
+validation draws stay distinct, so no number is affected, but seeds `s` and `s + 1` are not fully
+independent streams. Deriving the inference stream from `SeedSequence([seed, 1])` would fix that and
+move every validation R^2 at noise level, so it was left alone; code review 2026-11, A-03.)
 
 **Perturbation reseeded the global RNG mid-training.** `shuffle_tensor_cols` called
 `torch.manual_seed(seed + epoch)` every epoch, resetting torch's global generator inside the
 training loop, and the resulting seed streams collided (training epoch 1 shared a stream with
 prediction; `conditional_rf`'s per-column offset `seed + epoch + j` self-collided). Each
-perturber now owns a private RNG and touches no global state.
+perturber now owns a private RNG and touches no global state. The collision within one run is gone;
+see the note on the inference stream above for the one across seeds.
 
 **Tensors were built on mismatched devices.** `pred_nn` built its tensors on CPU with no
 `.to(DEVICE)` while training ran on GPU, mixing two RNG streams in one run. Everything now
