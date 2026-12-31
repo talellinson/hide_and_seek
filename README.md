@@ -38,7 +38,7 @@ Both this package and the frozen repo answer to the import name `hide_and_seek`,
 frozen one has no `__init__.py` — it is a PEP 420 *namespace* package. When Python scans
 `sys.path` it records a namespace portion and keeps looking, and a regular package found
 later wins outright. So installing this package anywhere in the same environment shadows the
-frozen one no matter that `repo_paths.py` puts the frozen root at `sys.path[0]`:
+frozen one no matter that the frozen repo's own `repo_paths.py` (in `AISTATS_2026/`) puts the frozen root at `sys.path[0]`:
 
 ```
 ImportError: cannot import name 'train_nn' from 'hide_and_seek.model'
@@ -63,7 +63,8 @@ scores = hs.evaluate(x_test, y_test, g=g_test)    # TPR/FDR/F1 + accuracy/roc_au
 ```
 
 `x` is `(n_samples, n_features)`. For classification `y` is either a label vector or one-hot
-rows; for regression it is a value per row. `g` is optional per-instance ground truth, same
+rows; for regression it is a value per row (`predict_proba` is for classification only; it raises
+`AttributeError` for regression, where `predict` gives the values). `g` is optional per-instance ground truth, same
 shape as the mask, with 1 where a feature genuinely drives that row's target — supply it and
 `evaluate` scores the masks themselves, not just the predictions.
 
@@ -217,9 +218,17 @@ src/hide_and_seek/
   model.py           HideAndSeek — the class you use
   nets.py            HideNet, GlobalHideNet, SeekNet, HideAndSeekNet
   perturbations.py   Perturber, MarginalPerturber, ConditionalRFPerturber
-  losses.py          lambda_schedule, task_loss, total_loss
+  losses.py          lambda_schedule, task_loss, mask_penalty, total_loss
   metrics.py         mask_metrics, classification_metrics, regression_metrics
+experiments/
+  collapse/          the mask-collapse study (its own README)
+  synthetic/         the synthetic-data runs and the lambda tuning notebook
+examples/            toy_example.py
+tests/               the suite; baselines/ holds the recorded Syn1-Syn6 numbers
 ```
+
+The package's public API (`hide_and_seek/__init__.py`) also exports `MaskCollapseWarning`,
+`make_perturber`, `PERTURBATION_METHODS`, `mask_penalty` and `regression_metrics`.
 
 `pytest -q` runs the suite. It needs a CUDA device — the same seed does not give the same
 model on CPU, so there is one device and one set of recorded numbers rather than a second
@@ -236,9 +245,12 @@ a discrete function of the trained model — either the binary masks come out id
 scores match to full float64 precision, or one row flipped and the scores move in the third
 decimal or sooner. Nothing lands in between, so 1e-8 sits in an empty gap.
 
-Baselines are keyed by the device they were recorded on — the same seed does not give the same
+Baselines are keyed by the GPU model they were recorded on — the same seed does not give the same
 model on different hardware. A device with no recorded baseline is skipped, with a message
-saying so.
+saying so. Baselines exist for the NVIDIA L4, the L40 and the RTX PRO 6000 Blackwell (the GPU the
+structure-learning project runs on); the results of two GPU models agree only within seed noise.
+`tests/syn_seed_spread.py` measures that noise (Syn1-Syn6 over a range of model seeds; its
+outputs are in `tests/baselines/seed_spread/`).
 
 ```bash
 python tests/record_syn_baseline.py                  # default CUDA device
@@ -249,7 +261,7 @@ python tests/record_syn_baseline.py --dry-run        # print the table, write no
 Re-record only when a behaviour change is intended — the diff on the JSON is then the record
 of exactly what moved. `pytest -m "not slow"` skips these.
 
-Recorded on an NVIDIA L4, 10k train / 10k test, λ=0.3, 500 epochs, seed 0:
+The table is the L4's baseline (one of the three); recorded on an NVIDIA L4, 10k train / 10k test, λ=0.3, 500 epochs, seed 0:
 
 | dataset | TPR % | FDR % | F1 % | kept | roc_auc |
 |---|---|---|---|---|---|
@@ -303,13 +315,19 @@ path serves both.
 
 **Prediction was not reproducible across calls.** The seeker's output depends on which null
 values get drawn, so `predict` and `predict_proba` could disagree. The draw now comes from a
-fixed inference stream, separate from the one training consumes.
+fixed inference stream, separate from the one training consumes. (That stream is `seed + 1`,
+which is also the *training* stream of a model with seed `seed + 1`: a seed's validation draw is the
+first rows of the next seed's epoch-0 training draw on the same bank. Each model's own training and
+validation draws stay distinct, so no number is affected, but seeds `s` and `s + 1` are not fully
+independent streams. Deriving the inference stream from `SeedSequence([seed, 1])` would fix that and
+move every validation R^2 at noise level, so it was left alone; code review 2026-11, A-03.)
 
 **Perturbation reseeded the global RNG mid-training.** `shuffle_tensor_cols` called
 `torch.manual_seed(seed + epoch)` every epoch, resetting torch's global generator inside the
 training loop, and the resulting seed streams collided (training epoch 1 shared a stream with
 prediction; `conditional_rf`'s per-column offset `seed + epoch + j` self-collided). Each
-perturber now owns a private RNG and touches no global state.
+perturber now owns a private RNG and touches no global state. The collision within one run is gone;
+see the note on the inference stream above for the one across seeds.
 
 **Tensors were built on mismatched devices.** `pred_nn` built its tensors on CPU with no
 `.to(DEVICE)` while training ran on GPU, mixing two RNG streams in one run. Everything now
